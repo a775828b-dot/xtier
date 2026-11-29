@@ -163,6 +163,8 @@ def select_tier1_tests(scopes):
         ordered.append((name, cmd, preset))
 
     sc = set(scopes)
+    if 'cold' in sc:
+        add('cold_safety_check', [py, 'tests/cold_safety_check.py'])
     if 'kvstore' in sc:
         add('kvstore_check', [py, 'tests/kvstore_check.py'])
         add('kvstore_bridge_check', [py, 'tests/kvstore_bridge_check.py'])
@@ -171,6 +173,8 @@ def select_tier1_tests(scopes):
         add('elastic_check', [py, 'tests/elastic_check.py'])
         add('tables_check', [py, 'tests/tables_check.py'])
         add('prefill_cpu_share_check', [py, 'tests/prefill_cpu_share_check.py'])
+        add('pin_budget_check', [py, 'tests/pin_budget_check.py'])
+        add('cold_safety_check', [py, 'tests/cold_safety_check.py'])
         for preset in ('glm53', 'ds41_1017', 'hy4flash'):
             add(f'cache_check:{preset}', [py, 'tests/cache_check.py', '--preset', preset], preset)
             add(f'mailbox_check:{preset}', [py, 'tests/mailbox_check.py', '--preset', preset], preset)

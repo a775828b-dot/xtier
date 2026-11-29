@@ -41,6 +41,7 @@ the checkpoint, a copy without the marker): its manifest marks those layers ('on
 and such a layer's records are never rewritten, nor are records written from expert tensors that read as zeros
 (2026-11-10 audit R2: a start from another directory wrote the only copy over with zeros).
 """
+import contextlib
 import hashlib
 import json
 import logging
@@ -48,6 +49,10 @@ import os
 import threading
 import time
 import zlib
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None
 from pathlib import Path
 
 import torch
@@ -139,43 +144,156 @@ def require_checkpoint(layer_id):
             f'tools/cold_punch.py {_model_dir()} --restore writes the experts back.')
 
 
+def _cold_dirs():
+    dirs = [Path(p) for p in os.environ.get('XTIER_COLD_PATHS', '').split(':') if p]
+    if not dirs:
+        raise RuntimeError('xtier cold: XTIER_COLD=1 needs XTIER_COLD_PATHS (one directory per drive)')
+    return dirs
+
+
+def lock_path(first_dir, key):
+    """Cross-process flock file for cold store `key` (beside KEY.json)."""
+    return Path(first_dir) / f'{key}.lock'
+
+
+def _flock_try(fd, op, what, path, wait_s=0.5):
+    if fcntl is None:
+        return
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            fcntl.flock(fd, op | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f'xtier cold: {what}: store lock {path} is held by another process') from None
+            time.sleep(0.02)
+
+
+@contextlib.contextmanager
+def exclusive_lock(first_dir, key):
+    """Acquire an exclusive cross-process flock on cold store `key` (for offline tools: cold_punch, cold_relayout)."""
+    lp = lock_path(first_dir, key)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        _flock_try(fd, fcntl.LOCK_EX if fcntl else 0, f'cannot write store {key}', lp)
+        yield
+    finally:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def shared_lock(first_dir, key):
+    """Acquire a shared cross-process flock on cold store `key` (read-only access)."""
+    lp = lock_path(first_dir, key)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        _flock_try(fd, fcntl.LOCK_SH if fcntl else 0, f'cannot read store {key}', lp)
+        yield
+    finally:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def _valid_manifest(manifest):
+    return (isinstance(manifest, dict) and manifest.get('version') == 2
+            and isinstance(manifest.get('layers'), dict))
+
+
 class Store:
     """The process's store: one record file per drive and the manifest of every layer's records."""
 
     def __init__(self, key):
         from xtier.engine import ColdStore
-        dirs = [Path(p) for p in os.environ.get('XTIER_COLD_PATHS', '').split(':') if p]
-        if not dirs:
-            raise RuntimeError('xtier cold: XTIER_COLD=1 needs XTIER_COLD_PATHS (one directory per drive)')
+        dirs = _cold_dirs()
         for d in dirs:
             d.mkdir(parents=True, exist_ok=True)
         self.key = key
         self.paths = [d / f'{key}.cold' for d in dirs]
         self.manifest_path = dirs[0] / f'{key}.json'
-        self.only = only_layers(dirs[0], key)   # layers whose records are the only copy (tools/cold_punch.py)
-        self.manifest = {'version': 2, 'layers': {}}
-        if self.manifest_path.exists():
+        self.lock_path = lock_path(dirs[0], key)
+        self._lock_fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        self._ex_depth = 0
+        try:
+            _flock_try(self._lock_fd, fcntl.LOCK_SH if fcntl else 0, f'cannot open store {key}', self.lock_path)
+            self.only = only_layers(dirs[0], key)   # layers whose records are the only copy (tools/cold_punch.py)
+            self.manifest = {'version': 2, 'layers': {}}
+            if self.manifest_path.exists():
+                try:
+                    manifest = json.loads(self.manifest_path.read_text())
+                except (OSError, ValueError):
+                    manifest = None
+                    logger.warning('xtier cold: unreadable manifest %s', self.manifest_path)
+                if _valid_manifest(manifest):
+                    self.manifest = manifest
+                else:   # version 1 (a whole record on one drive) or unreadable: the files start again
+                    if cold_only() is not None or self.only:
+                        raise RuntimeError(f'xtier cold: {self.manifest_path} is not usable and these records are the only '
+                                           'copy of the experts: nothing is rewritten')
+                    with self.exclusive():
+                        for p in self.paths:
+                            p.unlink(missing_ok=True)
+                    logger.info('xtier cold: store %s has another layout, writing every layer again', key)
+            self.native = ColdStore(self.paths, int(_float('XTIER_COLD_THREADS', 8)))
+            self.ends = [0] * len(self.paths)
+            for layer in self.manifest['layers'].values():
+                if not isinstance(layer, dict) or not isinstance(layer.get('ends'), list):
+                    continue
+                for d, end in enumerate(layer['ends'][:len(self.paths)]):
+                    self.ends[d] = max(self.ends[d], int(end))
+            self.lock = threading.Lock()
+            self.written = self.reused = 0
+        except BaseException:
+            self.close()
+            raise
+
+    @contextlib.contextmanager
+    def exclusive(self):
+        """Upgrade this Store's cross-process flock from LOCK_SH to LOCK_EX while mutating records or manifest."""
+        if self._lock_fd < 0 or fcntl is None:
+            yield
+            return
+        if self._ex_depth == 0:
+            _flock_try(self._lock_fd, fcntl.LOCK_EX, f'cannot write store {self.key}', self.lock_path)
+        self._ex_depth += 1
+        try:
+            yield
+        finally:
+            self._ex_depth -= 1
+            if self._ex_depth == 0:
+                try:
+                    fcntl.flock(self._lock_fd, fcntl.LOCK_SH)
+                except OSError:
+                    pass
+
+    def close(self, _close=os.close, _flock=(fcntl.flock if fcntl is not None else None),
+              _un=(fcntl.LOCK_UN if fcntl is not None else 0)):
+        fd = getattr(self, '_lock_fd', -1)
+        if fd >= 0:
+            self._lock_fd = -1
+            if _flock is not None:
+                try:
+                    _flock(fd, _un)
+                except OSError:
+                    pass
             try:
-                manifest = json.loads(self.manifest_path.read_text())
-            except ValueError:
-                manifest = None
-                logger.warning('xtier cold: unreadable manifest %s', self.manifest_path)
-            if manifest is not None and manifest.get('version') == 2:
-                self.manifest = manifest
-            else:   # version 1 (a whole record on one drive) or unreadable: the files start again
-                if cold_only() is not None or self.only:
-                    raise RuntimeError(f'xtier cold: {self.manifest_path} is not usable and these records are the only '
-                                       'copy of the experts: nothing is rewritten')
-                for p in self.paths:
-                    p.unlink(missing_ok=True)
-                logger.info('xtier cold: store %s has another layout, writing every layer again', key)
-        self.native = ColdStore(self.paths, int(_float('XTIER_COLD_THREADS', 8)))
-        self.ends = [0] * len(self.paths)
-        for layer in self.manifest['layers'].values():
-            for d, end in enumerate(layer['ends'][:len(self.paths)]):
-                self.ends[d] = max(self.ends[d], end)
-        self.lock = threading.Lock()
-        self.written = self.reused = 0
+                _close(fd)
+            except OSError:
+                pass
+
+    def __del__(self):
+        self.close()
 
     def save(self):
         """The manifest replaced on the drive before the records it drops are overwritten (fsync, then the rename)."""
@@ -200,13 +318,17 @@ def write_json(path, value):
     """path replaced by value as JSON on the drive itself: a temporary file flushed, renamed over it, the directory
     flushed."""
     path = Path(path)
-    tmp = path.with_suffix('.tmp')
-    with open(tmp, 'w') as f:
-        f.write(json.dumps(value))
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
-    _fsync(path.parent, os.fsync)
+    tmp = path.with_name(f'{path.name}.tmp.{os.getpid()}.{threading.get_ident()}')
+    try:
+        with open(tmp, 'w') as f:
+            f.write(json.dumps(value))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        _fsync(path.parent, os.fsync)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def only_path(first_dir, key):
@@ -245,6 +367,13 @@ def store(key):
         return st
 
 
+def close_stores():
+    with _store_lock:
+        for st in list(_stores.values()):
+            st.close()
+        _stores.clear()
+
+
 class LayerPlan:
     """One layer's split: resident (the RAM slots' first experts, ranking order) and stored (a record each: every
     expert) experts."""
@@ -264,24 +393,53 @@ class LayerPlan:
         self.reads = []   # where the loader's expert tensors lie in the checkpoint files (direct.locate; save_ranges)
 
 
-def _units():
-    """XTIER_COLD_UNITS: the units a record's node part is split into across the drives, 1 (the part whole) or 3."""
-    u = (os.environ.get('XTIER_COLD_UNITS') or '1').strip()
-    if u not in ('1', '3'):
-        raise RuntimeError(f'xtier cold: XTIER_COLD_UNITS={u}: 1 or 3')
-    os.environ['XTIER_COLD_UNITS'] = u   # as the engine reads it (xtier_cold_attach takes exactly 1 or 3; audit R8)
-    return int(u)
+def _configured_drives():
+    return len([p for p in os.environ.get('XTIER_COLD_PATHS', '').split(':') if p])
+
+
+def _units(nodes=None, drives=None, *, export=False):
+    """XTIER_COLD_UNITS: units per node part (1, 3, 4, or unset/'auto').
+    When unset/'auto': 1 whenever nodes >= drives (unchanged on multi-NUMA hosts); on single-NUMA / few-NUMA hosts
+    where nodes < drives, automatically selects 3 or 4 so 2-4 drives stripe out of the box without XTIER_SPLIT_NODES."""
+    raw = (os.environ.get('XTIER_COLD_UNITS') or '').strip().lower()
+    if raw in ('', 'auto'):
+        d = drives if drives is not None else _configured_drives()
+        if nodes is not None and d and nodes < d:
+            if d <= nodes * 3 and (d == 3 or (nodes * 3) % d == 0):
+                u = 3
+            else:
+                u = 4
+        else:
+            u = 1
+    elif raw in ('1', '3', '4'):
+        u = int(raw)
+    else:
+        raise RuntimeError(f'xtier cold: XTIER_COLD_UNITS={raw}: 1, 3, 4 or auto')
+    if export:
+        os.environ['XTIER_COLD_UNITS'] = str(u)   # as the engine reads it (xtier_cold_attach takes 1, 3 or 4)
+    return u
 
 
 def _unit_pieces(sizes, units):
-    """Per unit of a node part, its pieces as (piece, offset in the piece, bytes), in the order they lie on the drive.
-    One unit: the six pieces. Three: the gate piece and the up piece, each as four 512-byte aligned quarters, then the
-    other four pieces: four pieces a read, as the engine's reads take them (csrc/engine/engine.cpp ensure_resident)."""
+    """Per unit of a node part, its pieces as (piece, offset in the piece, bytes), in contiguous node-part order.
+    1: all 6 pieces; 3: gate, up, and [sg, su, down, sd]; 4: 4 balanced ~25% contiguous slices (4 pieces each),
+    matching csrc/engine/engine.cpp ensure_resident and tools/cold_punch.py."""
     if units == 1:
         return [[(p, 0, s) for p, s in enumerate(sizes)]]
-    quarter = sizes[0] // 4 // 512 * 512   # the gate and the up piece are the same size
-    return ([[(p, r * quarter, quarter if r < 3 else sizes[p] - 3 * quarter) for r in range(4)] for p in (0, 1)]
-            + [[(p, 0, sizes[p]) for p in range(2, 6)]])
+    W = sizes[0]
+    quarter = W // 4 // 512 * 512   # gate, up and down are all W bytes
+    if units == 3:
+        return ([[(p, r * quarter, quarter if r < 3 else sizes[p] - 3 * quarter) for r in range(4)] for p in (0, 1)]
+                + [[(p, 0, sizes[p]) for p in range(2, 6)]])
+    if units == 4:
+        halfq = quarter // 2 // 512 * 512
+        return [
+            [(0, 0, quarter), (0, quarter, quarter), (0, 2 * quarter, halfq), (0, 2 * quarter + halfq, quarter - halfq)],
+            [(0, 3 * quarter, W - 3 * quarter), (1, 0, quarter), (1, quarter, halfq), (1, quarter + halfq, quarter - halfq)],
+            [(1, 2 * quarter, W - 2 * quarter), (2, 0, sizes[2]), (3, 0, sizes[3]), (4, 0, quarter)],
+            [(4, quarter, quarter), (4, 2 * quarter, quarter), (4, 3 * quarter, W - 3 * quarter), (5, 0, sizes[5])],
+        ]
+    raise RuntimeError(f'xtier cold: unsupported units={units} (expected 1, 3 or 4)')
 
 
 def _drive_parts(nodes, drives, unit_bytes=None):
@@ -294,7 +452,10 @@ def _drive_parts(nodes, drives, unit_bytes=None):
     spec = os.environ.get('XTIER_COLD_PARTS')
     counts = [int(c) for c in spec.split(':')] if spec else [total // drives + (d < total % drives) for d in range(drives)]
     if len(counts) != drives or sum(counts) != total or min(counts) < 1:
-        raise RuntimeError(f'xtier cold: XTIER_COLD_PARTS={spec} needs {drives} counts of at least 1 summing to {total}')
+        hint = ''
+        if total < drives:
+            hint = f' (nodes={nodes}, units={units}: try XTIER_COLD_UNITS=4 or set XTIER_SPLIT_NODES so nodes*units >= {drives})'
+        raise RuntimeError(f'xtier cold: XTIER_COLD_PARTS={spec} needs {drives} counts of at least 1 summing to {total}{hint}')
     if units == 1:
         return counts, hand_out(counts)
     size = [unit_bytes[u % units] for u in range(total)]
@@ -305,21 +466,79 @@ def _drive_parts(nodes, drives, unit_bytes=None):
     return counts, drive_of
 
 
-def _unit_layout(sizes, nodes, drives):
+def _unit_layout(sizes, nodes, drives, *, export=False):
     """(the units' pieces, the units' bytes, the units per drive, each unit's drive) of XTIER_COLD_UNITS and
     XTIER_COLD_PARTS for node parts of these piece sizes."""
-    units = _unit_pieces(sizes, _units())
-    unit_bytes = [sum(b for _, _, b in u) for u in units]
+    u = _units(nodes, drives, export=export)
+    units = _unit_pieces(sizes, u)
+    unit_bytes = [sum(b for _, _, b in part) for part in units]
     counts, drive_of = _drive_parts(nodes, drives, unit_bytes)
     return units, unit_bytes, counts, drive_of
 
 
-def _layout_matches(entry, record, drives, units, counts, drive_of):
+def _layout_matches(entry, record, drives, units, counts, drive_of, *, scale_format=None, H=None, I=None, E=None, nodes=None):
     """Whether a manifest entry's records lie as this layout puts them (entries from before units have no units and no
-    map: whole node parts, handed out in turn)."""
-    return (entry is not None and entry.get('record') == record and len(entry.get('starts', [])) == drives
+    map: whole node parts, handed out in turn; entries with format/shape fields must match them)."""
+    if not isinstance(entry, dict):
+        return False
+    if not (entry.get('record') == record and len(entry.get('starts', [])) == drives
             and entry.get('parts', counts) == counts and entry.get('units', 1) == units
-            and entry.get('map', drive_of) == drive_of)
+            and entry.get('map', drive_of) == drive_of):
+        return False
+    for k, want in (('format', scale_format), ('hidden', H), ('inter', I), ('experts', E), ('nodes', nodes)):
+        if want is not None and k in entry and entry[k] != want:
+            return False
+    return True
+
+
+def _files_intact(st, entry, share):
+    """Check that every drive's .cold file exists, is aligned, and covers [starts[d], ends[d])."""
+    starts = entry.get('starts')
+    ends = entry.get('ends')
+    stored = entry.get('stored')
+    if not (isinstance(starts, list) and isinstance(ends, list) and isinstance(stored, list)):
+        return False
+    if len(starts) != len(st.paths) or len(ends) != len(st.paths):
+        return False
+    n = len(stored)
+    for d, p in enumerate(st.paths):
+        s, e = starts[d], ends[d]
+        if not isinstance(s, int) or not isinstance(e, int) or s < 0 or s % 512 or e != s + n * share[d]:
+            return False
+        try:
+            if p.stat().st_size < e:
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _spot_indices(n):
+    return sorted({0, n // 2, n - 1}) if n > 0 else []
+
+
+def _read_sample_crc(st, starts, where, unit_bytes, nodes, U, i, buf=None):
+    if buf is None:
+        buf = torch.empty(3 * 4096, dtype=torch.uint8)
+    skip = -buf.data_ptr() % 4096
+    base = buf.data_ptr() + skip
+    (f0, a), (f1, b) = where(starts, i, 0), where(starts, i, nodes * U - 1)
+    st.native.read([(f0, a, [(base, 4096)]), (f1, b + unit_bytes[-1] - 4096, [(base + 4096, 4096)])])
+    got = bytes(buf[skip:skip + 8192].numpy())
+    return zlib.crc32(got[4096:], zlib.crc32(got[:4096]))
+
+
+def _read_drive_crcs(st, starts, share):
+    """CRC32 of the first 4 KiB on every drive for this layer (catches per-drive corruption or drive-order swaps)."""
+    D = len(st.paths)
+    buf = torch.empty((D + 1) * 4096, dtype=torch.uint8)
+    skip = -buf.data_ptr() % 4096
+    base = buf.data_ptr() + skip
+    jobs = [(d, starts[d], [(base + d * 4096, 4096)]) for d in range(D) if share[d] >= 4096]
+    if jobs:
+        st.native.read(jobs)
+    raw = bytes(buf[skip:skip + D * 4096].numpy())
+    return [zlib.crc32(raw[d * 4096:(d + 1) * 4096]) if share[d] >= 4096 else 0 for d in range(D)]
 
 
 def hand_out(counts):
@@ -365,8 +584,8 @@ def _layout(H, I, nodes, scale_format):
     return sizes, part, nodes * part
 
 
-def _key(E, H, I, scale_format, nodes):
-    units = _units()
+def _key(E, H, I, scale_format, nodes, drives=None):
+    units = _units(nodes, drives)
     return os.environ.get('XTIER_COLD_KEY') or (f'{_model_name()}-E{E}-H{H}-I{I}-{scale_format}-n{nodes}'
                                                 + (f'-u{units}' if units > 1 else ''))
 
@@ -390,12 +609,9 @@ def where_records(drive_of, unit_bytes):
 
 
 def _nodes(threads):
-    """The NUMA nodes of the engine's workers for `threads`: the node count of a plan of this process."""
-    from xtier.engine import worker_cpus
-    found = set()
-    for c in worker_cpus(threads):
-        found.update(n for n in os.listdir(f'/sys/devices/system/cpu/cpu{c}') if n.startswith('node') and n[4:].isdigit())
-    return len(found)
+    """Worker node count of a plan of this process (queries C++ topology so XTIER_SPLIT_NODES / XTIER_NODES match)."""
+    from xtier.engine import topology_nodes
+    return topology_nodes()
 
 
 def loadable(lp, hidden, inter, scale_format, threads):
@@ -406,12 +622,45 @@ def loadable(lp, hidden, inter, scale_format, threads):
     nodes = _nodes(threads)
     sizes, _, record = _layout(hidden, inter, nodes, scale_format)
     st = store(_key(lp.experts, hidden, inter, scale_format, nodes))
-    units, _, counts, drive_of = _unit_layout(sizes, nodes, len(st.paths))
+    units, unit_bytes, counts, drive_of = _unit_layout(sizes, nodes, len(st.paths))
+    where = where_records(drive_of, unit_bytes)
     with st.lock:
         entry = st.manifest['layers'].get(str(lp.layer_id))
-        ok = (_layout_matches(entry, record, len(st.paths), len(units), counts, drive_of)
+        ok = (_layout_matches(entry, record, len(st.paths), len(units), counts, drive_of,
+                              scale_format=scale_format, H=hidden, I=inter, E=lp.experts, nodes=nodes)
               and (entry.get('source') == source() or only_in_store(lp.layer_id))
-              and sorted(entry.get('stored', [])) == sorted(lp.stored))
+              and sorted(entry.get('stored', [])) == sorted(lp.stored)
+              and _files_intact(st, entry, where.share))
+        if ok and isinstance(entry.get('samples'), dict) and entry['samples']:
+            buf = torch.empty(3 * 4096, dtype=torch.uint8)
+            for idx_s, want_crc in entry['samples'].items():
+                try:
+                    got_crc = _read_sample_crc(st, entry['starts'], where, unit_bytes, nodes, len(units), int(idx_s), buf)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning('xtier cold: layer %s fast-load sample read failed: %s', lp.layer_id, exc)
+                    ok = False
+                    break
+                if got_crc != want_crc:
+                    logger.warning('xtier cold: layer %s record %s CRC mismatch on fast-load (store corrupt or drives swapped)',
+                                   lp.layer_id, idx_s)
+                    ok = False
+                    break
+        if ok and isinstance(entry.get('drive_crcs'), list) and len(entry['drive_crcs']) == len(st.paths):
+            try:
+                got_d = _read_drive_crcs(st, entry['starts'], where.share)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning('xtier cold: layer %s fast-load drive CRC read failed: %s', lp.layer_id, exc)
+                ok = False
+            else:
+                if got_d != entry['drive_crcs']:
+                    logger.warning('xtier cold: layer %s drive CRC mismatch on fast-load (store corrupt or drives swapped)',
+                                   lp.layer_id)
+                    ok = False
+        if not ok and only_in_store(lp.layer_id):
+                raise RuntimeError(
+                    f'xtier cold: layer {lp.layer_id}: store {st.key} failed integrity check (CRC/size mismatch) '
+                    'and holds the only copy of its experts'
+                )
         if ok:
             lp.stored = entry['stored']
         return ok
@@ -435,7 +684,7 @@ def attach_loaded(plan, lp, scale_format):
     nodes, H, I, E = plan.nodes(), plan.hidden, plan.inter, plan.experts
     sizes, _, record = _layout(H, I, nodes, scale_format)
     st = store(_key(E, H, I, scale_format, nodes))
-    units, unit_bytes, _, drive_of = _unit_layout(sizes, nodes, len(st.paths))
+    units, unit_bytes, _, drive_of = _unit_layout(sizes, nodes, len(st.paths), export=True)
     where = where_records(drive_of, unit_bytes)
     t0 = time.time()
     with st.lock:
@@ -460,7 +709,7 @@ def attach(plan, lp, inputs, scale_format):
     sizes, _, record = _layout(H, I, nodes, scale_format)
     st = store(_key(E, H, I, scale_format, nodes))
     D = len(st.paths)
-    units, unit_bytes, counts, drive_of = _unit_layout(sizes, nodes, D)
+    units, unit_bytes, counts, drive_of = _unit_layout(sizes, nodes, D, export=True)
     U = len(units)
     where = where_records(drive_of, unit_bytes)
     share = where.share   # a record's bytes on each drive
@@ -468,27 +717,37 @@ def attach(plan, lp, inputs, scale_format):
     t0 = time.time()
     with st.lock:
         entry = st.manifest['layers'].get(key)
-        layout_ok = _layout_matches(entry, record, D, U, counts, drive_of) and entry.get('stored') == lp.stored
+        layout_ok = (_layout_matches(entry, record, D, U, counts, drive_of,
+                                     scale_format=scale_format, H=H, I=I, E=E, nodes=nodes)
+                     and entry.get('stored') == lp.stored)
         reuse = False
-        if layout_ok:   # the records are there: check two samples of each against the weights
+        spot_crcs = {}
+        spot_set = set(_spot_indices(len(lp.stored)))
+        if layout_ok and _files_intact(st, entry, share):   # the records are there: check two samples of each against the weights
             buf = torch.empty(3 * 4096, dtype=torch.uint8)
-            skip = -buf.data_ptr() % 4096                       # O_DIRECT: a block-aligned destination
-            base = buf.data_ptr() + skip
             reuse = True
             for i, e in enumerate(lp.stored):
-                (f0, a), (f1, b) = where(entry['starts'], i, 0), where(entry['starts'], i, nodes * U - 1)
-                st.native.read([(f0, a, [(base, 4096)]), (f1, b + unit_bytes[-1] - 4096, [(base + 4096, 4096)])])
-                got = bytes(buf[skip:skip + 8192].numpy())
-                if zlib.crc32(got[4096:], zlib.crc32(got[:4096])) != _sample(inputs, e, nodes, H, I, group):
+                want = _sample(inputs, e, nodes, H, I, group)
+                if _read_sample_crc(st, entry['starts'], where, unit_bytes, nodes, U, i, buf) != want:
                     reuse = False
                     break
+                if i in spot_set:
+                    spot_crcs[str(i)] = want
         if reuse:
             starts = entry['starts']
             st.reused += 1
-            if entry.get('source') != source():   # checked against this checkpoint: the next start may read them
-                st.sync()
-                entry['source'] = source()
-                st.save()
+            if entry.get('source') != source() or 'samples' not in entry or 'drive_crcs' not in entry or 'format' not in entry:
+                with st.exclusive():
+                    st.sync()
+                    entry['source'] = source()
+                    entry['format'] = scale_format
+                    entry['hidden'] = H
+                    entry['inter'] = I
+                    entry['experts'] = E
+                    entry['nodes'] = nodes
+                    entry['samples'] = spot_crcs
+                    entry['drive_crcs'] = _read_drive_crcs(st, starts, share)
+                    st.save()
         else:
             only = (entry or {}).get('only')
             if only or key in st.only or '*' in st.only:
@@ -502,43 +761,49 @@ def attach(plan, lp, inputs, scale_format):
                 raise RuntimeError(
                     f"xtier cold: layer {key}: the checkpoint's expert tensors read as zeros ({_model_dir()}: one whose "
                     f'experts tools/cold_punch.py took out, without its {MARKER}?): no records are written from them')
-            size = [len(lp.stored) * b for b in share]   # on each drive
-            if layout_ok or (_layout_matches(entry, record, D, U, counts, drive_of)
-                             and len(entry.get('stored', [])) >= len(lp.stored)):
-                starts = entry['starts']   # rewrite in place
-            else:
-                starts = list(st.ends)
-                st.ends = [s + z for s, z in zip(starts, size)]
-            st.manifest['layers'].pop(key, None)
-            st.save()
+            with st.exclusive():
+                size = [len(lp.stored) * b for b in share]   # on each drive
+                if layout_ok or (_layout_matches(entry, record, D, U, counts, drive_of,
+                                                 scale_format=scale_format, H=H, I=I, E=E, nodes=nodes)
+                                 and len(entry.get('stored', [])) >= len(lp.stored)):
+                    starts = entry['starts']   # rewrite in place
+                else:
+                    starts = list(st.ends)
+                    st.ends = [s + z for s, z in zip(starts, size)]
+                st.manifest['layers'].pop(key, None)
+                st.save()
 
-            errors = []
+                errors = []
 
-            def write(d):   # drive d: its units of every record, in unit order, back to back
-                try:
-                    mine = [u for u in range(nodes * U) if drive_of[u] == d]
-                    for i, e in enumerate(lp.stored):
-                        pieces = []
-                        for u in mine:
-                            src = _pieces(inputs, e, u // U, nodes, H, I, group)
-                            pieces += [(src[p][0] + o, b) for p, o, b in units[u % U]]
-                        st.native.write(d, starts[d] + i * share[d], pieces)
-                except BaseException as e:   # re-raised after the join: the manifest must not vouch for these records
-                    errors.append(e)
+                def write(d):   # drive d: its units of every record, in unit order, back to back
+                    try:
+                        mine = [u for u in range(nodes * U) if drive_of[u] == d]
+                        for i, e in enumerate(lp.stored):
+                            pieces = []
+                            for u in mine:
+                                src = _pieces(inputs, e, u // U, nodes, H, I, group)
+                                pieces += [(src[p][0] + o, b) for p, o, b in units[u % U]]
+                            st.native.write(d, starts[d] + i * share[d], pieces)
+                    except BaseException as e:   # re-raised after the join: the manifest must not vouch for these records
+                        errors.append(e)
 
-            threads = [threading.Thread(target=write, args=(d,)) for d in range(D)]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join()
-            if errors:
-                raise errors[0]
-            st.sync()
-            st.manifest['layers'][key] = dict(record=record, stored=lp.stored, starts=starts, parts=counts,
-                                              ends=[s + z for s, z in zip(starts, size)], source=source(),
-                                              **({'units': U, 'map': drive_of} if U > 1 else {}))
-            st.save()
-            st.written += 1
+                threads = [threading.Thread(target=write, args=(d,)) for d in range(D)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                if errors:
+                    raise errors[0]
+                st.sync()
+                samples = {str(i): _sample(inputs, lp.stored[i], nodes, H, I, group) for i in _spot_indices(len(lp.stored))}
+                drive_crcs = _read_drive_crcs(st, starts, share)
+                st.manifest['layers'][key] = dict(record=record, stored=lp.stored, starts=starts, parts=counts,
+                                                  ends=[s + z for s, z in zip(starts, size)], source=source(),
+                                                  format=scale_format, hidden=H, inter=I, experts=E, nodes=nodes,
+                                                  samples=samples, drive_crcs=drive_crcs,
+                                                  **({'units': U, 'map': drive_of} if U > 1 else {}))
+                st.save()
+                st.written += 1
     return _attach(plan, lp, st, starts, where, sizes, units, nodes, record, 'reused' if reuse else 'written', t0)
 
 
@@ -602,9 +867,8 @@ def save_ranges():
                         layers[str(layer_id)] = dict(sizes=sizes, reads=[
                             (r[0], r[1], files.setdefault(names[r[2]], len(files)), r[3], r[4]) for r in reads])
                 path = st.manifest_path.with_suffix('.ranges')
-                with open(f'{path}.tmp', 'w') as f:
-                    f.write(json.dumps(dict(source=source(), files=list(files), layers=layers)))
-                os.replace(f'{path}.tmp', path)
+                with st.lock, st.exclusive():
+                    write_json(path, dict(source=source(), files=list(files), layers=layers))
                 logger.info('xtier cold: noted the expert tensors of %d of %d layers in %s', len(layers), len(items), path)
     except OSError as e:   # only tools/cold_punch.py needs them
         logger.warning('xtier cold: where the expert tensors lie was not saved: %s', e)
@@ -647,19 +911,37 @@ def _start_reporter():
     _reporter.start()
 
 
+_stage_pin_warned = False
+
+
 def _stage(b, need):
-    """Staging b for need bytes: pageable memory with its block-aligned range page-locked (cudaHostRegister). torch's
-    pinned allocator rounds a block up to a power of two: two 5.06 GB stagings took 16.3 GiB at 70 % cold."""
-    from xtier.backend.prefill import _check, _runtime
+    """Staging b for need bytes: 4 KiB block-aligned pageable memory, page-locked via cudaHostRegister when allowed.
+    Falls back cleanly to unpinned aligned memory (uploaded via bounce buffer) if pinning is disabled or fails."""
+    global _stage_pin_warned
+    from xtier.backend.prefill import _check, _pin_allowed, _pin_mode, _runtime
     cudart = _runtime()
     if _locked[b] is not None:   # a larger one replaces it: no upload or read may still use it
         torch.cuda.synchronize()
         cudart.cudaHostUnregister(_locked[b])
         _staging[b] = _locked[b] = None
+    elif _staging[b] is not None:
+        torch.cuda.synchronize()
+        _staging[b] = None
     buf = torch.empty(need + 8192, dtype=torch.uint8)
     base = (buf.data_ptr() + 4095) // 4096 * 4096
-    _check(cudart.cudaHostRegister(base, (need + 4095) // 4096 * 4096, 0), 'cudaHostRegister')
-    _staging[b], _locked[b] = buf, base
+    nbytes = (need + 4095) // 4096 * 4096
+    locked = None
+    if _pin_allowed():
+        rc = cudart.cudaHostRegister(base, nbytes, 0)
+        if rc == 0:
+            locked = base
+        elif _pin_mode() == '1':
+            _check(rc, 'cudaHostRegister')
+        elif not _stage_pin_warned:
+            _stage_pin_warned = True
+            logger.warning('xtier cold: cudaHostRegister of %.2f GiB staging failed (CUDA %d); using pageable staging + bounce buffer',
+                           nbytes / (1 << 30), rc)
+    _staging[b], _locked[b] = buf, locked
 
 
 class PrefillCold:
@@ -687,6 +969,9 @@ class PrefillCold:
         self.ticket = None
         self.reads = 0        # experts read
         self.read_s = 0.0     # time the uploads waited for their reads
+
+    def is_pinned(self):
+        return _locked[self.index % 2] is not None
 
     def _buffers(self):
         b = self.index % 2

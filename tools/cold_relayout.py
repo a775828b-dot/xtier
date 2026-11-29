@@ -12,6 +12,7 @@ then start with XTIER_COLD_KEY=NEW_KEY XTIER_COLD_PATHS=<the new paths> XTIER_CO
 The layer shape comes from the old key (-E..-H..-I..-mxfp4|nvfp4-n..) or --hidden / --inter / --nodes / --format.
 """
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -55,12 +56,12 @@ def main():
     ap.add_argument('--paths', required=True)
     ap.add_argument('--new-key', required=True)
     ap.add_argument('--new-paths', required=True)
-    ap.add_argument('--units', type=int, choices=(1, 3), default=3)
+    ap.add_argument('--units', type=int, choices=(1, 3, 4), default=3)
     ap.add_argument('--parts', default='', help="the new store's XTIER_COLD_PARTS (units per drive; default even)")
     ap.add_argument('--hidden', type=int)
     ap.add_argument('--inter', type=int)
     ap.add_argument('--nodes', type=int)
-    ap.add_argument('--format', choices=('mxfp4', 'nvfp4'))
+    ap.add_argument('--format', choices=('mxfp4', 'nvfp4', 'mxfp8'))
     ap.add_argument('--batch', type=int, default=64, help='records moved at a time')
     ap.add_argument('--threads', type=int, default=8, help='readers per drive')
     ap.add_argument('--dry-run', action='store_true', help='the plan and the space check only')
@@ -78,7 +79,7 @@ def main():
     if old.get('version') != 2 or not old.get('layers'):
         stop(f'{old_manifest}: not a version 2 manifest with layers')
 
-    shape = re.search(r'-E(\d+)-H(\d+)-I(\d+)-(mxfp4|nvfp4)-n(\d+)', a.key)
+    shape = re.search(r'-E(\d+)-H(\d+)-I(\d+)-(mxfp4|nvfp4|mxfp8)-n(\d+)', a.key)
     H = a.hidden or (shape and int(shape.group(2)))
     I = a.inter or (shape and int(shape.group(3)))
     fmt = a.format or (shape and shape.group(4))
@@ -125,6 +126,9 @@ def main():
     if a.dry_run:
         return
 
+    stack = contextlib.ExitStack()
+    stack.enter_context(cold.shared_lock(old_dirs[0], a.key))
+    stack.enter_context(cold.exclusive_lock(new_dirs[0], a.new_key))
     src = ColdStore([d / f'{a.key}.cold' for d in old_dirs], a.threads, writable=False)
     dst = ColdStore([d / f'{a.new_key}.cold' for d in new_dirs], a.threads, writable=True)
     B = a.batch
@@ -181,17 +185,12 @@ def main():
         e = {k: v for k, v in entry.items() if k not in ('units', 'map')}
         e.update(starts=starts, ends=ends, parts=counts, **({'units': U, 'map': drive_of} if U > 1 else {}))
         layers_new[lid] = e
-    tmp = new_manifest.with_suffix('.tmp')
-    with open(tmp, 'w') as f:
-        f.write(json.dumps({'version': 2, 'layers': layers_new}))
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, new_manifest)
-    fsync(new_dirs[0])
+    cold.write_json(new_manifest, {'version': 2, 'layers': layers_new})
     ranges = old_dirs[0] / f'{a.key}.ranges'
     if ranges.exists():
         shutil.copyfile(ranges, new_dirs[0] / f'{a.new_key}.ranges')
         fsync(new_dirs[0] / f'{a.new_key}.ranges')
+    stack.close()
     print(f'{a.new_key}: {moved / GIB:.1f} GiB in {time.time() - t0:.0f} s, every record compared; manifest '
           f'{new_manifest}. The old store {a.key} is unchanged.')
 

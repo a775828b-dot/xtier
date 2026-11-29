@@ -44,6 +44,8 @@ def engine() -> C.CDLL:
         lib.xtier_shard.restype = _I
         lib.xtier_nodes.argtypes = [_P]
         lib.xtier_nodes.restype = _I
+        lib.xtier_topology_nodes.argtypes = []
+        lib.xtier_topology_nodes.restype = _I
         lib.xtier_worker_cpus.argtypes = [_I, _P, _I]
         lib.xtier_worker_cpus.restype = _I
         lib.xtier_create4.argtypes = [_I, _I, _I, _I, _I, C.c_float, _I] + [_P] * 7
@@ -68,6 +70,15 @@ def engine() -> C.CDLL:
 def isa() -> str:
     """Kernel build in use: "avx512", "avx2", or "none" (unsupported CPU / XTIER_ISA)."""
     return engine().xtier_isa().decode()
+
+
+def topology_nodes() -> int:
+    """Worker node count of the C++ engine topology (includes XTIER_NODES, cgroup cpuset, and XTIER_SPLIT_NODES)."""
+    lib = engine()
+    n = lib.xtier_topology_nodes()
+    if n < 1:
+        raise RuntimeError(lib.xtier_last_error().decode())
+    return int(n)
 
 
 def worker_cpus(threads: int) -> list[int]:
@@ -205,7 +216,8 @@ class CpuPlan:
         """Cold experts handled by the forwards: files / offsets of every expert's node parts, each in XTIER_COLD_UNITS
         units ([(e * nodes + n) * units + t]; -1: never leaves RAM), initial decayed use counts, their half-life in
         forwards (xtier_cold_attach; the engine reads XTIER_COLD_UNITS too)."""
-        units = 3 if (os.environ.get('XTIER_COLD_UNITS') or '1').strip() == '3' else 1
+        u_env = (os.environ.get('XTIER_COLD_UNITS') or '1').strip()
+        units = int(u_env) if u_env in ('1', '3', '4') else 1
         if len(files) != self.experts * self.nodes() * units or len(offsets) != len(files):
             raise ValueError(f'xtier: cold files / offsets need one entry per expert, node part and unit ({units})')
         f = (C.c_int32 * len(files))(*files)

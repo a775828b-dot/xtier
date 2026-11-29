@@ -26,7 +26,8 @@ os.environ.update(XTIER_COLD='1', XTIER_COLD_PATHS=':'.join(map(str, DRIVES)), X
 from xtier.cache import cold  # noqa: E402
 
 H, I, E, NODES, FORMAT, THREADS = 2048, 1024, 4, 2, 'mxfp4', 2
-KEY = f'test-model-E{E}-H{H}-I{I}-{FORMAT}-n{NODES}' + ('-u3' if os.environ.get('XTIER_COLD_UNITS') == '3' else '')
+_u = os.environ.get('XTIER_COLD_UNITS', '1')
+KEY = f'test-model-E{E}-H{H}-I{I}-{FORMAT}-n{NODES}' + (f'-u{_u}' if _u in ('3', '4') else '')
 TOOL = [sys.executable, str(Path(__file__).resolve().parents[1] / 'tools' / 'cold_punch.py'), str(MODEL)]
 PATHS = ['--paths', ':'.join(map(str, DRIVES))]
 sizes, part, record = cold._layout(H, I, NODES, FORMAT)
@@ -112,6 +113,10 @@ ident = cold.checkpoint_id(MODEL)
 
 code, out = tool(*PATHS, '--dry-run')
 check('dry run passes and changes nothing', code == 0 and ids() == before and not (MODEL / cold.MARKER).exists(), out[-90:])
+# live Store holds LOCK_SH: mutating punch must refuse until the server closes the store
+code, out = tool(*PATHS)
+check('punch refused while store is open', code != 0 and 'held by another process' in out, out[-90:])
+cold.close_stores()
 
 byte = os.pread(fds[1], 1, 5000)
 os.pwrite(fds[1], bytes([byte[0] ^ 1]), 5000)
@@ -201,6 +206,7 @@ try:
 except RuntimeError as e:
     check('a changed file: the stale marker stops the start', '--restore' in str(e), str(e)[-70:])
 os.utime(MODEL / 'model-1.safetensors', ns=(stat.st_atime_ns, stat.st_mtime_ns))
+cold.close_stores()
 
 code, out = tool('--restore')
 check('restore', code == 0 and not (MODEL / cold.MARKER).exists(), out[-70:])

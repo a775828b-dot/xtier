@@ -133,7 +133,9 @@ void *xtier_cold_open(const char *const *paths,int count,int threads,int writabl
         file->fd=open(paths[i],(writable?O_RDWR|O_CREAT:O_RDONLY)|O_DIRECT|O_CLOEXEC,0644);
         store->files.push_back(file);
         if(file->fd<0) {
-            cold_error=std::string("Cannot open ")+paths[i]+": "+std::strerror(errno);
+            int e=errno;
+            cold_error=std::string("Cannot open ")+paths[i]+": "+std::strerror(e);
+            if(e==EINVAL)cold_error+=" (O_DIRECT unsupported on this filesystem; on WSL2 use a Linux ext4 path instead of /mnt/...)";
             xtier_cold_close(store);return nullptr;
         }
         for(int t=0;t<threads;t++)file->readers.emplace_back(reader,store,file);

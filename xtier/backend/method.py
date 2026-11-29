@@ -566,10 +566,13 @@ class XTierMoEMethod(FusedMoEMethodBase):
         if not config.gpu_prefill_min() and not cached:
             return
         t0 = time.perf_counter()
-        for method in new:
-            method.prefill.ensure_registered()
-        logger.info('xtier: pinned the shards of %d layers for GPU prefill in %.1f s', len(new),
-                    time.perf_counter() - t0)
+        pinned = sum(1 for method in new if method.prefill.ensure_registered())
+        if pinned == len(new):
+            logger.info('xtier: pinned the shards of %d layers for GPU prefill in %.1f s', len(new),
+                        time.perf_counter() - t0)
+        else:
+            logger.info('xtier: pinned the shards of %d of %d layers in %.1f s (%d layers use bounce-buffer upload)',
+                        pinned, len(new), time.perf_counter() - t0, len(new) - pinned)
         if cached:
             from xtier.cache import pool
             pool.fill_all()

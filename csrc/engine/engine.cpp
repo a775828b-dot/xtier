@@ -1483,7 +1483,9 @@ public:
         // a job per unit of a node part (cold.py _unit_pieces): one unit, the six pieces; three units of four pieces each,
         // the gate piece and the up piece each in four 512-byte aligned quarters, then the scales and the down piece
         const int U=cold_units,n=U==1?6:4;
-        const size_t quarter=sizes[0]/4/512*512;   // the gate and the up piece are the same size
+        const size_t W=sizes[0];
+        const size_t quarter=W/4/512*512;   // gate, up and down are all W bytes
+        const size_t halfq=quarter/2/512*512;
         const int jobs=int(cold_miss.size())*nodes*U;
         std::vector<int> files(jobs);std::vector<long long> offsets(jobs);
         std::vector<void*> dst(size_t(jobs)*n);std::vector<size_t> len(size_t(jobs)*n);
@@ -1493,8 +1495,17 @@ public:
             const size_t at=(size_t(e)*nodes+node)*U+t;
             files[j]=cold_file[at];offsets[j]=cold_offset[at];
             if(U==1)for(int p=0;p<6;p++){dst[j*6+p]=base[p]+s*sizes[p];len[j*6+p]=sizes[p];}
-            else if(t<2)for(int r=0;r<4;r++){dst[j*4+r]=base[t]+s*sizes[t]+r*quarter;len[j*4+r]=r<3?quarter:sizes[t]-3*quarter;}
-            else for(int p=2;p<6;p++){dst[j*4+p-2]=base[p]+s*sizes[p];len[j*4+p-2]=sizes[p];}
+            else if(U==3) {
+                if(t<2)for(int r=0;r<4;r++){dst[j*4+r]=base[t]+s*sizes[t]+r*quarter;len[j*4+r]=r<3?quarter:W-3*quarter;}
+                else for(int p=2;p<6;p++){dst[j*4+p-2]=base[p]+s*sizes[p];len[j*4+p-2]=sizes[p];}
+            } else {
+                // U==4: contiguous 4-way split of [gate, up, sg, su, down, sd] (~25% each, 4 pieces each)
+                auto put=[&](int r,int p,size_t off,size_t nb){dst[j*4+r]=base[p]+s*sizes[p]+off;len[j*4+r]=nb;};
+                if(t==0){put(0,0,0,quarter);put(1,0,quarter,quarter);put(2,0,2*quarter,halfq);put(3,0,2*quarter+halfq,quarter-halfq);}
+                else if(t==1){put(0,0,3*quarter,W-3*quarter);put(1,1,0,quarter);put(2,1,quarter,halfq);put(3,1,quarter+halfq,quarter-halfq);}
+                else if(t==2){put(0,1,2*quarter,W-2*quarter);put(1,2,0,sizes[2]);put(2,3,0,sizes[3]);put(3,4,0,quarter);}
+                else {put(0,4,quarter,quarter);put(1,4,2*quarter,quarter);put(2,4,3*quarter,W-3*quarter);put(3,5,0,sizes[5]);}
+            }
         }
         cold_taken=taken;
         if(cold_overlap) {
@@ -1537,8 +1548,8 @@ public:
         // unit of the part's six pieces, or three units, see ensure_resident)
         // xtier/cache/cold.py _units checked it and wrote it back as 1 or 3; anything else would read another layout
         const std::string units=std::getenv("XTIER_COLD_UNITS")?std::getenv("XTIER_COLD_UNITS"):"1";
-        if(units!="1"&&units!="3")return -1;
-        cold_units=units=="3"?3:1;
+        if(units!="1"&&units!="3"&&units!="4")return -1;
+        cold_units=std::stoi(units);
         const size_t entries=size_t(experts)*nodes*cold_units;
         cold_file.assign(files,files+entries);cold_offset.assign(offsets,offsets+entries);
         for(int e=0;e<experts;e++)if(slot_of[e]<0&&!stored(e))return -1;   // in neither RAM nor the store
@@ -1747,6 +1758,10 @@ int XTIER_API(xtier_shard)(void *plan,int node,void **pointers,size_t *bytes) {
 int XTIER_API(xtier_nodes)(void *plan) {
     if(!plan){last_error="Null plan";return -1;}
     return static_cast<Handle*>(plan)->plan->node_count();
+}
+int XTIER_API(xtier_topology_nodes)() {
+    try {return topology().nodes;}
+    catch(const std::exception &e){last_error=e.what();return -1;}
 }
 int XTIER_API(xtier_worker_cpus)(int threads,int *cpus,int capacity) {
     try {

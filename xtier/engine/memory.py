@@ -41,6 +41,7 @@ def interleave(address: int, nbytes: int, nodes=None) -> bool:
 
 
 def pinned_interleaved(shape, dtype: torch.dtype) -> torch.Tensor:
+    import os
     shape = tuple(int(d) for d in shape)
     nbytes = math.prod(shape) * torch.empty(0, dtype=dtype).element_size()
     if nbytes == 0:
@@ -48,11 +49,25 @@ def pinned_interleaved(shape, dtype: torch.dtype) -> torch.Tensor:
     buf = mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
     raw = torch.frombuffer(buf, dtype=torch.uint8)
     spread = interleave(raw.data_ptr(), nbytes)
-    err = torch.cuda.cudart().cudaHostRegister(raw.data_ptr(), nbytes, _REGISTER_PORTABLE_MAPPED)
-    if int(err) != 0:
-        buf.close()
-        raise RuntimeError(f'xtier: cudaHostRegister of {nbytes} bytes failed: {err}')
+    pin_env = (os.environ.get('XTIER_PREFILL_PIN') or 'auto').strip().lower()
+    budget_raw = (os.environ.get('XTIER_PIN_BUDGET_GIB') or '').strip()
+    skip_pin = pin_env in ('0', 'off', 'false', 'no') or (budget_raw != '' and float(budget_raw) == 0.0)
+    strict = pin_env in ('1', 'on', 'true', 'yes', 'strict')
+    pinned = False
+    if not skip_pin:
+        cudart = torch.cuda.cudart()
+        err = int(cudart.cudaHostRegister(raw.data_ptr(), nbytes, _REGISTER_PORTABLE_MAPPED))
+        if err != 0:
+            err = int(cudart.cudaHostRegister(raw.data_ptr(), nbytes, 0))
+        if err == 0:
+            pinned = True
+        elif strict:
+            buf.close()
+            raise RuntimeError(f'xtier: cudaHostRegister of {nbytes} bytes failed: {err}')
+        else:
+            logger.warning('xtier: cudaHostRegister of %.2f GiB host table failed (CUDA %d); falling back to pageable NUMA-interleaved memory',
+                           nbytes / 2**30, err)
     _keep.append(buf)
-    logger.info('xtier: %.2f GiB pinned host memory (%s), %s', nbytes / 2**30, dtype,
+    logger.info('xtier: %.2f GiB %s host memory (%s), %s', nbytes / 2**30, 'pinned' if pinned else 'pageable', dtype,
                 f'interleaved over NUMA nodes {memory_nodes()}' if spread else 'default NUMA placement')
     return raw.view(dtype).view(shape)

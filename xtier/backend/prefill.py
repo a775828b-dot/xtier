@@ -586,6 +586,123 @@ def _check(rc, what):
         raise RuntimeError(f'{what} failed with CUDA error {rc}')
 
 
+_pin_lock = threading.Lock()
+_pinned_bytes = 0
+_pin_exhausted = False
+_pin_warned = False
+_bounce_lock = threading.Lock()
+_bounce_slots = None
+_bounce_idx = 0
+_bounce_disabled = False
+
+
+def _pin_mode() -> str:
+    """XTIER_PREFILL_PIN: 'auto' (default: pin up to budget and fall back on failure), '1' (strict), '0' (off)."""
+    v = (os.environ.get('XTIER_PREFILL_PIN') or 'auto').strip().lower()
+    if v in ('0', 'off', 'false', 'no'):
+        return '0'
+    if v in ('1', 'on', 'true', 'yes', 'strict'):
+        return '1'
+    return 'auto'
+
+
+def _pin_budget_bytes():
+    """XTIER_PIN_BUDGET_GIB: host-pinning cap in GiB (unset = unlimited, 0 = never pin shards)."""
+    raw = (os.environ.get('XTIER_PIN_BUDGET_GIB') or '').strip()
+    if not raw:
+        return None
+    val = float(raw)
+    if val < 0:
+        raise ValueError(f'XTIER_PIN_BUDGET_GIB must be >= 0, got {raw}')
+    return int(val * (1 << 30))
+
+
+def _pin_allowed() -> bool:
+    if _pin_mode() == '0':
+        return False
+    if _pin_exhausted:
+        return False
+    budget = _pin_budget_bytes()
+    if budget is not None and budget == 0:
+        return False
+    return True
+
+
+def _warn_pin_fallback(reason: str) -> None:
+    global _pin_warned
+    if not _pin_warned:
+        _pin_warned = True
+        logger.warning('xtier: %s; uploading unpinned shards via reusable pinned bounce buffer', reason)
+
+
+def _reset_pin_state() -> None:
+    """Reset process-wide pin accounting and bounce state (for tests)."""
+    global _pinned_bytes, _pin_exhausted, _pin_warned, _bounce_slots, _bounce_idx, _bounce_disabled
+    with _pin_lock:
+        _pinned_bytes = 0
+        _pin_exhausted = False
+        _pin_warned = False
+    with _bounce_lock:
+        _bounce_slots = None
+        _bounce_idx = 0
+        _bounce_disabled = False
+
+
+def _get_bounce_slots(min_bytes: int):
+    """Two small reusable pinned bounce buffers (XTIER_PIN_BOUNCE_MIB, default 64 MiB total) for unpinned H2D."""
+    global _bounce_slots, _bounce_disabled
+    if _bounce_disabled:
+        return None
+    with _bounce_lock:
+        if _bounce_disabled:
+            return None
+        cap_mib = max(4, int(os.environ.get('XTIER_PIN_BOUNCE_MIB', '64') or 64))
+        slot_cap = max(min_bytes, (cap_mib * (1 << 20)) // 2)
+        if _bounce_slots is not None and _bounce_slots[0][0].numel() >= min_bytes:
+            return _bounce_slots
+        if _bounce_slots is not None:
+            for _, ev in _bounce_slots:
+                ev.synchronize()
+        try:
+            _bounce_slots = [
+                (torch.empty(slot_cap, dtype=torch.uint8, pin_memory=True), torch.cuda.Event()),
+                (torch.empty(slot_cap, dtype=torch.uint8, pin_memory=True), torch.cuda.Event()),
+            ]
+        except RuntimeError as exc:
+            _bounce_disabled = True
+            _bounce_slots = None
+            logger.warning('xtier: pinned bounce buffer allocation failed (%s); falling back to pageable H2D copy', exc)
+            return None
+        return _bounce_slots
+
+
+def _bounce_upload_2d(cudart, dst: int, dpitch: int, src: int, width: int, height: int, stream: int) -> None:
+    """Upload `height` contiguous rows of `width` bytes from unpinned host `src` to device `dst` (pitch `dpitch`)."""
+    global _bounce_idx
+    if height <= 0 or width <= 0:
+        return
+    slots = _get_bounce_slots(width)
+    if slots is None:
+        _check(cudart.cudaMemcpy2DAsync(dst, dpitch, src, width, width, height, 1, stream), 'cudaMemcpy2DAsync')
+        return
+    slot_bytes = slots[0][0].numel()
+    max_rows = max(1, slot_bytes // width)
+    ext = torch.cuda.ExternalStream(stream)
+    h0 = 0
+    while h0 < height:
+        h = min(max_rows, height - h0)
+        with _bounce_lock:
+            buf, ev = slots[_bounce_idx]
+            _bounce_idx ^= 1
+        ev.synchronize()
+        nbytes = h * width
+        C.memmove(buf.data_ptr(), src + h0 * width, nbytes)
+        _check(cudart.cudaMemcpy2DAsync(dst + h0 * dpitch, dpitch, buf.data_ptr(), width, width, h, 1, stream),
+               'cudaMemcpy2DAsync')
+        ev.record(ext)
+        h0 += h
+
+
 def _shard_layout(H, I, nodes=4, group=16, wdiv=2):
     # Placement of each node shard inside the original tensors: (staging index, first
     # row of node 0, rows per node, total rows, bytes per row). Order matches xtier_shard.
@@ -625,7 +742,8 @@ def _share_buffers(H, k, n):
         cudart = _runtime()
         if b is not None:
             torch.cuda.synchronize()
-            cudart.cudaHostUnregister(b['_reg'])
+            if b['_reg'] is not None:
+                cudart.cudaHostUnregister(b['_reg'])
             _share_host.pop((H, k), None)
             del b
         cap = -(-max(n, 4096) // 4096) * 4096
@@ -638,9 +756,18 @@ def _share_buffers(H, k, n):
         raw = torch.empty(total + 4096, dtype=torch.uint8)
         pad = (4096 - (raw.data_ptr() & 4095)) & 4095
         slab = raw[pad:pad + total]
-        _check(cudart.cudaHostRegister(slab.data_ptr(), total, 0), 'cudaHostRegister')
+        reg_ptr = None
+        if _pin_allowed():
+            rc = cudart.cudaHostRegister(slab.data_ptr(), total, 0)
+            if rc == 0:
+                reg_ptr = slab.data_ptr()
+            elif _pin_mode() == '1':
+                _check(rc, 'cudaHostRegister')
+            else:
+                logger.warning('xtier: cudaHostRegister of CPU-share buffer (%d MiB) failed (CUDA %d); using pageable memory',
+                               total >> 20, rc)
         b = _share_host[(H, k)] = dict(
-            cap=cap, _raw=raw, _reg=slab.data_ptr(),
+            cap=cap, _raw=raw, _reg=reg_ptr,
             x=slab[off_x:off_x + cap * H * 2].view(torch.bfloat16).view(cap, H),
             ids=slab[off_ids:off_ids + cap * k * 4].view(torch.int32).view(cap, k),
             w=slab[off_w:off_w + cap * k * 4].view(torch.float32).view(cap, k),
@@ -666,7 +793,10 @@ class Prefill:
         self.mxfp4 = self.scale_format == 'mxfp4'
         self.mxfp8 = self.scale_format == 'mxfp8'
         if (self.mxfp4 or self.mxfp8) and os.environ.get('XTIER_PREFILL_FROM_SHARDS', '1') != '1':
-            raise ValueError(f'{self.scale_format.upper()} requires native scale shards')
+            raise ValueError(
+                f'{self.scale_format.upper()} requires native scale shards '
+                '(to limit or disable host pinning, set XTIER_PIN_BUDGET_GIB or XTIER_PREFILL_PIN=0 instead)'
+            )
         self.wdiv = 1 if self.mxfp8 else 2
         self.scale_group = 32 if (self.mxfp4 or self.mxfp8) else 16
         self.experts = experts
@@ -727,6 +857,8 @@ class Prefill:
         self.cold = None          # cold experts (cold.PrefillCold): this call's virtual expert order
         self._cold_globals = None
         self.registered = False
+        self._pin_attempted = False
+        self._pinned_nbytes = 0
         if native is not None and os.environ.get('XTIER_PREFILL_FROM_SHARDS', '1') == '1':
             # Upload straight from the NUMA-bound CPU shards instead of keeping a second
             # full pinned copy of every CPU layer (~1.4 GB each). Bytes are identical.
@@ -737,34 +869,84 @@ class Prefill:
                 self.shards = shards
                 self.layout = _shard_layout(H, I, len(shards), self.scale_group, self.wdiv)
                 for i in (4, 5):
-                    w = torch.empty(shapes[i], dtype=torch.float32, pin_memory=True)
+                    try:
+                        w = torch.empty(shapes[i], dtype=torch.float32, pin_memory=_pin_allowed())
+                    except RuntimeError:
+                        w = torch.empty(shapes[i], dtype=torch.float32)
                     C.memmove(w.data_ptr(), pointers[i], w.numel() * w.element_size())
                     self.weights.append(w)
                 return
         for i, (shape, ptr) in enumerate(zip(shapes, pointers)):
             if i < 4 and ptr is None:
                 continue
-            w = torch.empty(shape, dtype=torch.uint8 if i < 4 else torch.float32, pin_memory=True)
+            dt = torch.uint8 if i < 4 else torch.float32
+            try:
+                w = torch.empty(shape, dtype=dt, pin_memory=_pin_allowed())
+            except RuntimeError as exc:
+                if _pin_mode() == '1':
+                    raise
+                _warn_pin_fallback(f'pin_memory allocation failed ({exc})')
+                w = torch.empty(shape, dtype=dt)
             C.memmove(w.data_ptr(), ptr, w.numel() * w.element_size())
             self.weights.append(w)
 
-    def ensure_registered(self):
-        if self.shards is None or self.registered:
-            return
+    def ensure_registered(self) -> bool:
+        global _pinned_bytes, _pin_exhausted
+        if self.shards is None:
+            return True
+        if self.registered:
+            return True
+        if self._pin_attempted:
+            return False
         if self.native is not None and os.environ.get('XTIER_LOCALIZE', '1') != '0':
             self.native.localize()
-        cudart = _runtime(); registered = []
-        try:
-            for row in self.shards:
-                for address, size in row:
-                    _check(cudart.cudaHostRegister(address, size, 0), 'cudaHostRegister')
-                    registered.append(address)
-        except BaseException:
-            for address in registered: cudart.cudaHostUnregister(address)
-            raise
+        mode = _pin_mode()
+        if mode == '0':
+            self._pin_attempted = True
+            _warn_pin_fallback('XTIER_PREFILL_PIN=0')
+            return False
+        need = sum(size for row in self.shards for _, size in row)
+        budget = _pin_budget_bytes()
+        with _pin_lock:
+            if _pin_exhausted:
+                self._pin_attempted = True
+                return False
+            if budget is not None and _pinned_bytes + need > budget:
+                self._pin_attempted = True
+                _warn_pin_fallback(f'XTIER_PIN_BUDGET_GIB reached ({_pinned_bytes / (1 << 30):.2f} / {budget / (1 << 30):.2f} GiB)')
+                return False
+        cudart = _runtime()
+        registered = []
+        failed_rc = 0
+        for row in self.shards:
+            for address, size in row:
+                rc = cudart.cudaHostRegister(address, size, 0)
+                if rc != 0:
+                    failed_rc = rc
+                    break
+                registered.append(address)
+            if failed_rc != 0:
+                break
+        if failed_rc != 0:
+            for address in registered:
+                cudart.cudaHostUnregister(address)
+            if mode == '1':
+                _check(failed_rc, 'cudaHostRegister')
+            with _pin_lock:
+                _pin_exhausted = True
+                pinned_gib = _pinned_bytes / (1 << 30)
+            self._pin_attempted = True
+            _warn_pin_fallback(f'cudaHostRegister failed with CUDA error {failed_rc} after {pinned_gib:.2f} GiB pinned')
+            return False
+        with _pin_lock:
+            _pinned_bytes += need
+        self._pinned_nbytes = need
         self.registered = True
+        self._pin_attempted = True
+        return True
 
     def close(self):
+        global _pinned_bytes
         self._fp4_swizzled_scales = None
         self._mxfp8_swizzled_scales = None
         if self.shards is not None:
@@ -772,6 +954,10 @@ class Prefill:
                 torch.cuda.synchronize()
                 for row in self.shards:
                     for address, _ in row: _runtime().cudaHostUnregister(address)
+                with _pin_lock:
+                    _pinned_bytes = max(0, _pinned_bytes - self._pinned_nbytes)
+                self._pinned_nbytes = 0
+                self.registered = False
             self.shards = None
 
     def _globals(self):
@@ -821,13 +1007,20 @@ class Prefill:
                 continue
             if shards is not self.shards:   # the cold staging: read from NVMe while the RAM slots upload
                 self.cold.wait(s0, s1)
+                src_pinned = self.cold.is_pinned()
+            else:
+                src_pinned = self.registered
             for node, row in enumerate(shards):
                 for (address, size), (index, first, rows, total, width) in zip(row, layout):
                     if indices is not None and index not in indices:
                         continue
                     dst = slot[index].data_ptr() + d0 * total * width + (first + node * rows) * width
-                    _check(cudart.cudaMemcpy2DAsync(dst, total * width, address + s0 * rows * width, rows * width,
-                                                    rows * width, s1 - s0, 1, stream), 'cudaMemcpy2DAsync')
+                    src_ptr = address + s0 * rows * width
+                    if src_pinned:
+                        _check(cudart.cudaMemcpy2DAsync(dst, total * width, src_ptr, rows * width,
+                                                        rows * width, s1 - s0, 1, stream), 'cudaMemcpy2DAsync')
+                    else:
+                        _bounce_upload_2d(cudart, dst, total * width, src_ptr, rows * width, s1 - s0, stream)
 
     def run(self, x, out, ids, routing, m, k, stream, output_dtype=torch.bfloat16, cold_table=None):
         global _first_plan, _last_plan
@@ -1114,10 +1307,14 @@ class Prefill:
         if swiz is not None:
             return swiz
         from flashinfer import block_scale_interleave
-        self.ensure_registered()
+        if not self.ensure_registered():
+            return None
         CH, E = self.chunk, self.experts
-        s13_h = torch.empty(self.shapes[2], dtype=torch.uint8, pin_memory=True)
-        s2_h = torch.empty(self.shapes[3], dtype=torch.uint8, pin_memory=True)
+        try:
+            s13_h = torch.empty(self.shapes[2], dtype=torch.uint8, pin_memory=True)
+            s2_h = torch.empty(self.shapes[3], dtype=torch.uint8, pin_memory=True)
+        except RuntimeError:
+            return None
         dummy = torch.empty((1,), dtype=torch.uint8, device='cuda')
         s13_d = torch.empty(self.slot_shapes[2], dtype=torch.uint8, device='cuda')
         s2_d = torch.empty(self.slot_shapes[3], dtype=torch.uint8, device='cuda')
@@ -1929,10 +2126,14 @@ class Prefill:
         if swiz is not None:
             return swiz
         from flashinfer import block_scale_interleave
-        self.ensure_registered()
+        if not self.ensure_registered():
+            return None
         CH, E = self.chunk, self.experts
-        s13_h = torch.empty(self.shapes[2], dtype=torch.uint8, pin_memory=True)
-        s2_h = torch.empty(self.shapes[3], dtype=torch.uint8, pin_memory=True)
+        try:
+            s13_h = torch.empty(self.shapes[2], dtype=torch.uint8, pin_memory=True)
+            s2_h = torch.empty(self.shapes[3], dtype=torch.uint8, pin_memory=True)
+        except RuntimeError:
+            return None
         dummy = torch.empty((1,), dtype=torch.uint8, device='cuda')
         s13_d = torch.empty(self.slot_shapes[2], dtype=torch.uint8, device='cuda')
         s2_d = torch.empty(self.slot_shapes[3], dtype=torch.uint8, device='cuda')

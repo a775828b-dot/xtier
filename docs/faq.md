@@ -62,6 +62,14 @@ FlashInfer 的内核在加载权重之前编译，好过在第一个请求里现
 
 注意力、嵌入这些非专家部分必须放显存，它们比显存还大时，冷专家也救不了，要换更大的卡或用多卡。
 
+### WSL2 / Windows 下锁页失败（`cudaHostRegister` 报错）或锁页内存受限
+
+Windows / WSL2 的 WDDM/dxg 驱动对 `cudaHostRegister` 锁页总量有严格上限，默认给全部模型权重锁页（100–300+ GiB）会触发失败。现在可以按需限额或关闭锁页：
+
+- **`XTIER_PIN_BUDGET_GIB=N`**：给主机锁页设上限（单位 GiB，留空不限，裸机行为不变；`0` 表示全部不锁页）。
+- **`XTIER_PREFILL_PIN=auto|0|1`**（默认 `auto`）：在 `auto` 下锁页达到预算或被系统拒绝时，未锁页的层自动退化为小的双缓冲锁页中转区上传（`XTIER_PIN_BOUNCE_MIB`，默认 64 MiB，如连中转区也不能锁页则自动回退到普通 pageable H2D），不再让启动崩溃；设为 `0` 可直接跳过全部锁页；设为 `1` 为严格模式。
+- 分片未锁页时，`XTIER_DECODE_MISS_GPU` 会自动关闭并打印一次性提示；MXFP4/MXFP8 下如需省锁页，用 `XTIER_PREFILL_PIN=0` 或 `XTIER_PIN_BUDGET_GIB`，不要用 `XTIER_PREFILL_FROM_SHARDS=0`。
+
 ## 冷专家和只存一份
 
 ### 冷专家池用什么盘
@@ -93,6 +101,15 @@ FlashInfer 的内核在加载权重之前编译，好过在第一个请求里现
 这次启动用的模型目录和冷存储里的记录对不上，而这些记录是专家唯一的一份（打过洞）。常见原因是从另一个目录启动：同一模型的变体、没带 `XTIER-COLD-ONLY` 的目录副本。这种目录的专家张量读出来是零，以前会拿这些零把记录整个重写一遍。现在冷存储自己记着哪些层是唯一副本（清单里的 `only`，旁边的 `KEY.only`），一律不重写；没有这个记号的旧存储，看到专家张量是零也不写。
 
 从打洞的那个目录启动（开 `XTIER_FAST_LOAD=1`），或者先 `python tools/cold_punch.py 那个目录 --restore` 把专家写回去。
+
+### 单 NUMA 机器挂多块冷盘（如 4 块 NVMe），怎么让所有盘一起出力
+
+默认 `XTIER_COLD_UNITS=auto` 在逻辑 NUMA 节点数小于冷盘数时，会自动启用 3 段或 4 段切分（如 1 NUMA + 4 块盘自动选 `4`，把每个专家均匀铺到全部 4 块盘上，兼容 `cold_punch.py` 和 `cold_relayout.py`）。也可以显式设 `XTIER_COLD_UNITS=4`，或用 `XTIER_SPLIT_NODES=4` 把单 NUMA 逻辑拆成 4 个节点分片。多 NUMA 机器（节点数 ≥ 盘数）下 `auto` 保持不分段（`1`）。
+
+### 启动报 `O_DIRECT` 错误（`EINVAL`）或 `.lock is held by another process`
+
+- **`O_DIRECT` / `EINVAL`**：冷存储读写使用 `O_DIRECT`。在 WSL2 下请把 `XTIER_COLD_PATHS` 放在 WSL2 内的 ext4 磁盘上，不要放在 `/mnt/c` 等 9p/drvfs 路径下。
+- **`.lock is held by another process`**：冷存储有跨进程文件锁（`KEY.lock`），禁止两个进程同时重写同一冷存储，也禁止在推理服务未停止时运行 `tools/cold_punch.py` 或覆写目标的 `tools/cold_relayout.py`。先停掉占用的服务进程再执行。
 
 ### 打洞之后有什么风险
 

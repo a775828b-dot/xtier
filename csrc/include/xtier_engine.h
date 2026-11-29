@@ -114,6 +114,7 @@ void xtier_last_timings(void *plan, double *times);
 int xtier_shard(void *plan, int node, void **pointers, size_t *bytes);
 // Number of worker nodes (weight shards) of the plan, or -1.
 int xtier_nodes(void *plan);
+int xtier_topology_nodes(void);
 // CPUs the expert workers bind to for `threads` (same rule as create, current topology and
 // XTIER_NODE_CORES); fills cpus[0..threads) and returns threads, or -1. No threads started.
 int xtier_worker_cpus(int threads, int *cpus, int capacity);

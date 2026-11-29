@@ -15,6 +15,7 @@ over. The records are then the only copy: losing a drive of the store means down
 without XTier cannot load this directory.
 """
 import argparse
+import contextlib
 import ctypes as C
 import json
 import mmap
@@ -260,6 +261,8 @@ def punch(model, paths, key, dry_run, threads):
     if (model / cold.MARKER).exists():
         stop(f'{model} is already punched ({cold.MARKER}); --restore writes the experts back')
     st = Store(model, paths, key)
+    _lock = contextlib.ExitStack()
+    _lock.enter_context(cold.shared_lock(paths[0], st.key) if dry_run else cold.exclusive_lock(paths[0], st.key))
     if st.source != cold.checkpoint_id(model):
         stop('the files changed since the records were noted: a start with XTIER_COLD=1 checks them again')
     for L, entry in zip(st.layers, st.entries):
@@ -302,6 +305,7 @@ def punch(model, paths, key, dry_run, threads):
         freed += (s.st_blocks - p.stat().st_blocks) * 512
     if cold.checkpoint_id(model) != st.source:
         stop('the checkpoint id changed')
+    _lock.close()
     print(f'punched: {freed / 2 ** 30:.1f} GiB freed, {len(st.layers)} layers now load from {st.key} only', flush=True)
 
 
@@ -310,6 +314,8 @@ def restore(model, paths, key, threads):
         stop(f'{model} is not punched')
     marker = json.loads((model / cold.MARKER).read_text())
     st = Store(model, paths or [Path(d) for d in marker['paths']], key or marker['key'], only=set(marker['layers']))
+    _lock = contextlib.ExitStack()
+    _lock.enter_context(cold.exclusive_lock(st.paths[0], st.key))
     stats = [p.stat() for p in st.files]
     for p, s, name in zip(st.files, stats, st.names):
         if s.st_size != marker['files'][name][0]:
@@ -323,6 +329,7 @@ def restore(model, paths, key, threads):
         os.utime(p, ns=(p.stat().st_atime_ns, marker['files'][name][1]))
     st.mark(None)   # the store's note first: the marker still guards the directory meanwhile
     (model / cold.MARKER).unlink()
+    _lock.close()
     print(f'restored: {need / 2 ** 30:.1f} GiB written back and compared', flush=True)
 
 

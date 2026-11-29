@@ -602,14 +602,24 @@ def _miss_layer(pool):
     prefill = pool.prefill
     dev = pool.arena[0].device
     from xtier.backend.prefill import _check, _runtime
-    prefill.ensure_registered()
+    if not prefill.ensure_registered():
+        if not _miss.get('warned_unpinned'):
+            _miss['warned_unpinned'] = True
+            logger.warning('xtier cache: XTIER_DECODE_MISS_GPU requires pinned shards; disabled for unpinned layers')
+        return None
     cudart = _runtime()
     pieces = []   # device address, bytes per expert, offset in staging slot 0, bytes per staging slot
-    for node, shard in enumerate(prefill.shards):
-        for (address, _), (index, first, rows, total, width) in zip(shard, prefill.layout):
-            d = C.c_void_p()
-            _check(cudart.cudaHostGetDevicePointer(C.byref(d), C.c_void_p(address), 0), 'cudaHostGetDevicePointer')
-            pieces.append((d.value, rows * width, offsets[index] + (first + node * rows) * width, total * width))
+    try:
+        for node, shard in enumerate(prefill.shards):
+            for (address, _), (index, first, rows, total, width) in zip(shard, prefill.layout):
+                d = C.c_void_p()
+                _check(cudart.cudaHostGetDevicePointer(C.byref(d), C.c_void_p(address), 0), 'cudaHostGetDevicePointer')
+                pieces.append((d.value, rows * width, offsets[index] + (first + node * rows) * width, total * width))
+    except RuntimeError as exc:
+        if not _miss.get('warned_unpinned'):
+            _miss['warned_unpinned'] = True
+            logger.warning('xtier cache: XTIER_DECODE_MISS_GPU disabled (%s)', exc)
+        return None
     src = min(p[0] for p in pieces)
     table = [(a - src, n, o, s) for a, n, o, s in pieces]
     if any(x % 8 for p in table for x in p):

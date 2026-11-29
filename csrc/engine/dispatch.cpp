@@ -40,6 +40,7 @@ struct Impl {
     int (*localize)(void*);
     int (*shard)(void*,int,void**,size_t*);
     int (*nodes)(void*);
+    int (*topology_nodes)();
     int (*worker_cpus)(int,int*,int);
 };
 Impl impl_storage;
@@ -85,7 +86,7 @@ const Impl *load(const char *isa) {
             bind(h,p,"xtier_forward",m.forward)&&bind(h,p,"xtier_retain",m.retain)&&
             bind(h,p,"xtier_destroy",m.destroy)&&bind(h,p,"xtier_last_timings",m.last_timings)&&
             bind(h,p,"xtier_localize",m.localize)&&bind(h,p,"xtier_shard",m.shard)&&
-            bind(h,p,"xtier_nodes",m.nodes)&&bind(h,p,"xtier_worker_cpus",m.worker_cpus)&&
+            bind(h,p,"xtier_nodes",m.nodes)&&bind(h,p,"xtier_topology_nodes",m.topology_nodes)&&bind(h,p,"xtier_worker_cpus",m.worker_cpus)&&
             bind(h,p,"xtier_create4",m.create4)&&bind(h,p,"xtier_place",m.place)&&
             bind(h,p,"xtier_slot_table",m.slot_table)&&bind(h,p,"xtier_slot_pieces",m.slot_pieces)&&
             bind(h,p,"xtier_cold_attach",m.cold_attach)&&bind(h,p,"xtier_slot_pin",m.slot_pin)&&
@@ -169,5 +170,6 @@ void xtier_last_timings(void *plan,double *out){if(auto p=impl())p->last_timings
 int xtier_localize(void *plan){auto p=impl();return p?p->localize(plan):-1;}
 int xtier_shard(void *plan,int node,void **pointers,size_t *bytes){auto p=impl();return p?p->shard(plan,node,pointers,bytes):-1;}
 int xtier_nodes(void *plan){auto p=impl();return p?p->nodes(plan):-1;}
+int xtier_topology_nodes(){auto p=impl();return p?p->topology_nodes():-1;}
 int xtier_worker_cpus(int threads,int *cpus,int capacity){auto p=impl();return p?p->worker_cpus(threads,cpus,capacity):-1;}
 }
