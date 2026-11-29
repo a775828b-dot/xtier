@@ -20,6 +20,7 @@
   multiplied by ``torch._scaled_mm`` with per-token activation scales, takes 0.62 instead of 1.11 ms on the RTX PRO
   5000 (+0.66 GB). It is made when the draft attaches the target's head, before any graph capture. Draft proposals
   only: the target verifies every token with its BF16 head, so the output is the target's.
+- SM120 fused MXFP4 DSA indexer (``XTIER_DS_SM120_INDEXER``, default on on SM12x; see dsa_indexer_sm120.py): replaces DeepGEMM FP32-logits materialization on prefill (``FullTopKIndexer._deep_gemm_prefill``) and the ungrouped BF16-dequant Triton decode fallback (``DenseBlocksBackend.publish_decode`` / ``consume_decode``) with FlashInfer's Apache-2.0 SM120 fused MXFP4 ragged/paged top-k kernels (CUDA-graph safe, bit-identical top-k).
 - SM120 candidate indexer: SGLang sends every SM100-or-newer GPU to the sparse candidate table, whose DeepGEMM paged
   sparse MQA logits exist on SM100 only; on SM120 the dense-block candidates (SGLang's path below SM100, DeepGEMM's
   SM120 dense FP8 / FP4 MQA logits) serve prefill and decode.
@@ -611,13 +612,14 @@ def _markov_step_bias(original, self, prev_tokens, *, hidden_states=None, state=
 
 
 def install(registry, hook_type):
-    from xtier.packs.deepseek_v4 import mhc_sm120, ragged_verify, recall, wo_a
+    from xtier.packs.deepseek_v4 import dsa_indexer_sm120, mhc_sm120, ragged_verify, recall, wo_a
 
     registry.register('sglang.srt.speculative.dspark_components.dspark_planner.DSparkVerifyPlanner.set_forced_budget_frac',
                       ragged_verify.forced_budget, hook_type.AFTER)
     registry.register(REPLAY_TAIL, _replay_tail, hook_type.AROUND)
     wo_a.install(registry, hook_type)
     mhc_sm120.install(registry, hook_type)
+    dsa_indexer_sm120.install(registry, hook_type)
     if os.environ.get('XTIER_FP8_CONFIGS', '1') != '0':   # speed only: 0 keeps SGLang's own configs
         registry.register(FP8_CONFIGS, _fp8_configs, hook_type.AROUND)
     registry.register(MXFP8_LINEAR, _mxfp8_linear, hook_type.AROUND)

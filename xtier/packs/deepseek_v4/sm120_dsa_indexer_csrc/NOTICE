@@ -1,0 +1,9 @@
+This directory bundles the SM120 fused MXFP4 DSA indexer CUDA sources from
+FlashInfer (https://github.com/flashinfer-ai/flashinfer):
+  path:   flashinfer/experimental/sm120_dsa_indexer/csrc/
+  commit: 046ec1452567885fb8d0ac6c494eb9ec01424cea
+  license: Apache License, Version 2.0 (see per-file headers)
+
+Bundled because PyPI flashinfer-python 0.7.4 omits csrc/binding.cu from its
+wheel. When an installed FlashInfer wheel ships csrc/binding.cu, XTier uses
+the upstream directory automatically.

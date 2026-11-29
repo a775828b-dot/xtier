@@ -196,6 +196,7 @@ def select_tier1_tests(scopes):
     if 'ds41' in sc:
         add('ds_sparse_mla_check', [py, 'tests/ds_sparse_mla_check.py'])
         add('ds_mhc_inplace_check', [py, 'tests/ds_mhc_inplace_check.py'])
+        add('ds_sm120_indexer_check', [py, 'tests/ds_sm120_indexer_check.py'])
         add('ds_mxfp8_rows_check', [py, 'tests/ds_mxfp8_rows_check.py'])
         add('ds_wo_a_check', [py, 'tests/ds_wo_a_check.py'])
         add('ds_w8a16_check', [py, 'tests/ds_w8a16_check.py'])
