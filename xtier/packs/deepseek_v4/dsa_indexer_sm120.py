@@ -19,6 +19,16 @@ Replaces two SM120 bottlenecks in SGLang's ``v41_indexer`` without modifying SGL
 The 7 Apache-2.0 CUDA headers/sources from FlashInfer's ``experimental/sm120_dsa_indexer/csrc`` are bundled under
 ``sm120_dsa_indexer_csrc/`` because PyPI ``flashinfer-python 0.7.4`` omitted ``csrc/binding.cu`` from its wheel. If an
 installed FlashInfer wheel already ships ``csrc/binding.cu``, that upstream source directory is used automatically.
+
+Multi-GPU / Attention-DP + TP porting checklist:
+- Copy both ``dsa_indexer_sm120.py`` (at or after ``bf19e82``) and ``sm120_dsa_indexer_csrc/``; keep all dynamic
+  arguments of ``_finish_positions_to_slots_kernel`` non-constexpr with ``do_not_specialize`` so DP ranks never
+  trigger lockstep Triton recompilation storms on varying ``lmax``.
+- Keep ``_PREWARM_MIN_ROWS >= 64`` (or >= max graph batch rows per DP rank) and keep the ``_LOGITS`` capacity +
+  ``is_current_stream_capturing()`` guards in ``_decode_ws_ready`` / ``_decode_logits`` so lazy graph captures
+  cannot leak graph-pool allocations into global decode scratch.
+- Disable any legacy paged indexer hook (e.g. ``XTIER_DS_PAGED_INDEXER=0`` or remove ``paged_indexer.py`` from
+  ``install()``) and clear stale ``~/.triton/cache`` entries from older revisions.
 """
 
 from __future__ import annotations

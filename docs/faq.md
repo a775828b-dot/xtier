@@ -155,6 +155,16 @@ XTier 让服务进程崩溃时只转储线程的寄存器，不写内存（`/pro
 
 原因同上。冷专家的结果差在 FP32 末位，照抄 0 错、NLL 在两次启动之间的波动内，见[报告](reports/2026-11-01-cold-pcie5.md)。
 
+### 多卡（DP+TP）移植 SM120 DSA 索引器（`dsa_indexer_sm120.py`）怎么操作、避免卡顿
+
+早期版本的 `_finish_positions_to_slots_kernel` 把 `BATCH`、`K`、`SENTINEL`（即 `lmax`）等动态参数误标成 `tl.constexpr`，在非图/预热/eager decode 下每步 `lmax` 变化都会触发 Triton + LLVM + `ptxas` 重编译；多卡 Attention-DP+TP 全局锁步时，各分片并发编译还会瞬间吃光容器内存并把整机拖进长达数分钟的停顿。`bf19e82` 起已彻底修复，移植到多卡仓库按以下 5 步操作：
+
+1. **同步最新文件**：整体同步 `xtier/packs/deepseek_v4/dsa_indexer_sm120.py` 与 `xtier/packs/deepseek_v4/sm120_dsa_indexer_csrc/`（确认 `_finish_positions_to_slots_kernel` 仅 `RATIO`、`BLOCK` 为 `tl.constexpr`，且带 `do_not_specialize=['BATCH', 'K', 'SENTINEL', 'OUT_WIDTH', 'IDX_STRIDE', 'TABLE_STRIDE', 'PAGE_STRIDE']`）。
+2. **核对多卡高并发预热下限与图安全守卫**：保留 `_PREWARM_MIN_ROWS = 64`（若单 DP 图最大行数超过 64 则按需调大），并保留 `_decode_ws_ready()` 对 `_LOGITS` 的容量校验与 `_decode_logits()` 的 `is_current_stream_capturing()` 拦截，防止懒捕获把 CUDA Graph 私有内存池泄漏进全局 `_LOGITS`。
+3. **停用旧版 paged indexer 钩子**：如果目标仓库还挂着旧的 `paged_indexer.py`，启动时设 `XTIER_DS_PAGED_INDEXER=0` 或直接从 `install()` 中移除，避免与 `dsa_indexer_sm120.py` 冲突。
+4. **清理旧 Triton 缓存并验证编译数**：升级前清理历史 `~/.triton/cache`（可先用 `grep -rl _finish_positions_to_slots_kernel ~/.triton/cache | wc -l` 确认旧版是否堆积了大量重复缓存；修复后整个服务生命周期每个 `(RATIO, BLOCK)` 严格只编译 1 次）。
+5. **异常排查应急开关**：如多卡排障需临时二分，可设 `XTIER_DS_SM120_INDEXER_DECODE=0`（只保留 prefill 加速）或 `XTIER_DS_SM120_INDEXER=0` 退回官方路径；上线前建议跑 `python tests/ds_sm120_indexer_check.py` 验证零重编译与图内存池回归。
+
 ### MiniMax 还能用吗
 
 代码还在，但 2026-10-26 起暂停开发，新版本没有再测过，也需要 SGLang 的 M3.1 分支（PR #45925）。
