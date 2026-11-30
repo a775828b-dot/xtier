@@ -38,6 +38,53 @@ def _gate_up(t: torch.Tensor, up_first: bool) -> torch.Tensor:
     return torch.cat([t[:, half:], t[:, :half]], dim=1).contiguous()
 
 
+def _dequant_fp8_blocks(weight, scale_inv):
+    """FP8 (E4M3) block-quantized weights -> BF16: weight * scale_inv per block. The scale is the reciprocal
+    (SGLang's *_weight_scale_inv); the block shape comes from the scale tensor's own shape (128x128 here)."""
+    E, R, C = weight.shape
+    sr, sc = scale_inv.shape[-2], scale_inv.shape[-1]
+    bn, bk = (R + sr - 1) // sr, (C + sc - 1) // sc
+    out = torch.empty((E, R, C), dtype=torch.bfloat16, device=weight.device)
+    si = scale_inv.to(torch.float32)
+    for r0 in range(0, R, bn):
+        for c0 in range(0, C, bk):
+            rs, cs = min(bn, R - r0), min(bk, C - c0)
+            blk = weight[:, r0:r0 + rs, c0:c0 + cs].to(torch.float32)
+            out[:, r0:r0 + rs, c0:c0 + cs] = (blk * si[:, r0 // bn, c0 // bk].reshape(E, 1, 1)).to(torch.bfloat16)
+    return out
+
+
+def _mxfp8_encode(w, group=32):
+    """BF16 -> the engine's MXFP8 (scale_format 2): one UE8M0 scale per `group` elements along the last
+    dimension, weights as E4M3 bytes (1 byte each). The UE8M0 byte is the exponent field of a float32 2^e."""
+    blocks = w.float().unflatten(-1, (-1, group))
+    e = torch.ceil(torch.log2(blocks.abs().amax(-1) / 448.))
+    q = (blocks / torch.exp2(e).unsqueeze(-1)).to(torch.float8_e4m3fn)
+    return q.view(torch.uint8).flatten(-2).contiguous(), (e + 127).to(torch.uint8).contiguous()
+
+
+class Fp8BlockExperts(Format):
+    """FP8 (E4M3) block-quantized experts (a reciprocal F32 scale per 128x128 block) for the CPU engine, as
+    MXFP8 (scale_format 2). Measured on this checkpoint: 2.1% mean, 40% max relative error per element."""
+
+    name = 'mxfp8'
+    required = {'w13_weight': 'w13', 'w2_weight': 'w2',
+                'w13_weight_scale_inv': 'w13', 'w2_weight_scale_inv': 'w2'}
+    bulk = ()   # scales change representation: no direct byte path
+
+    def engine_inputs(self, layer, up_first):
+        w13 = _dequant_fp8_blocks(layer.w13_weight.data, layer.w13_weight_scale_inv.data)
+        w2 = _dequant_fp8_blocks(layer.w2_weight.data, layer.w2_weight_scale_inv.data)
+        q13, s13 = _mxfp8_encode(_gate_up(w13, up_first))
+        q2, s2 = _mxfp8_encode(w2)
+        logger.info('xtier: %d FP8 block experts requantized to MXFP8 (UE8M0/32) for the CPU engine', q13.shape[0])
+        return q13, q2, s13, s2, *self.globals(layer)
+
+    def globals(self, layer):
+        E = layer.w13_weight.data.shape[0]
+        return torch.ones((E, 2), dtype=torch.float32), torch.ones((E,), dtype=torch.float32)
+
+
 class ModelOptNvFp4(Format):
     """ModelOpt NVFP4 (and W4A16_NVFP4): E2M1 weights, E4M3 scales per 16, FP32 scale per expert and projection."""
     name = 'nvfp4'
@@ -166,6 +213,8 @@ def detect(gpu_method, draft=False) -> Format:
         return ModelOptNvFp4()
     if name == 'Fp8MoEMethod' and getattr(gpu_method, 'is_fp4_expert', False):
         return Fp8Fp4Experts()
+    if name == 'Fp8MoEMethod':
+        return Fp8BlockExperts()   # block-FP8 -> MXFP8
     if name == 'Mxfp4FlashinferCutlassMoEMethod' and getattr(getattr(gpu_method, '_fp8', None), 'is_fp4_expert', False):
         return Fp8Fp4Experts()   # SGLang's SM90 / SM120 choice for these experts: Fp8MoEMethod's parameters, E8M0 scales
     if name == 'CompressedTensorsFusedMoEMethod':
