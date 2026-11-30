@@ -139,4 +139,86 @@ for mode, B, next_n, lmax, actual_lens in [
     assert torch.equal(out_pages_con[:bs], ref_pages_con), f'{mode}: con mismatch!'
     print(f'PASS decode + CUDA graph exactness ({mode}, bs={bs}, lmax={lmax})')
 
+# 3. Zero-recompilation regression for _finish_positions_to_slots_kernel across varying batch/k/lmax/strides
+def _triton_cache_count(fn):
+    dc = getattr(fn, 'device_caches', None)
+    if dc is not None:
+        return sum(len(v[0]) for v in dc.values())
+    c = getattr(fn, 'cache', {})
+    return sum(len(v) if isinstance(v, dict) else 1 for v in c.values())
+
+
+for ratio in (1, 2):
+    cache_before = None
+    for idx_step, (b, lmax_s, table_extra, out_w) in enumerate([
+        (1, 193, 0, 512),
+        (1, 194, 0, 512),
+        (1, 195, 16, 512),
+        (6, 200, 32, 512),
+        (8, 300, 64, 512),
+        (12, 511, 0, 512),
+        (24, 512, 128, 512),
+        (48, 1024, 0, 512),
+        (64, 4096, 64, 512),
+        (7, 193, 0, 384),
+    ]):
+        k_s = min(out_w, lmax_s)
+        max_tok = lmax_s * ratio + table_extra + 16
+        req_tbl = torch.arange(b * max_tok, dtype=torch.int32, device=dev).view(b, max_tok)
+        req_rows_s = torch.arange(b, dtype=torch.int32, device=dev)
+        lens_s = torch.randint(0, lmax_s + 1, (b,), dtype=torch.int32, device=dev)
+        raw_s = torch.randint(-2, lmax_s, (b, k_s), dtype=torch.int32, device=dev)
+        out_s = torch.full((b, out_w), -77, dtype=torch.int32, device=dev)
+        dsa.finish_positions_to_slots(raw_s, lens_s, req_rows_s, req_tbl, out_s, ratio, sentinel=lmax_s)
+        torch.cuda.synchronize()
+        if idx_step == 0:
+            cache_before = _triton_cache_count(dsa._finish_positions_to_slots_kernel)
+            assert cache_before >= 1, 'expected at least 1 compiled kernel in Triton cache'
+        else:
+            cache_now = _triton_cache_count(dsa._finish_positions_to_slots_kernel)
+            assert cache_now == cache_before, (
+                f'finish_positions_to_slots recompiled on ratio={ratio} b={b} k={k_s} lmax={lmax_s} '
+                f'out_w={out_w}: cache {cache_before} -> {cache_now}'
+            )
+        # Spot-check exactness against PyTorch reference
+        for r in range(min(b, 4)):
+            row_vals = [int(v) for v in raw_s[r].tolist() if 0 <= int(v) < int(lens_s[r])]
+            row_vals.sort()
+            expected = [int(req_tbl[r, pos * ratio]) // ratio for pos in row_vals]
+            expected += [-1] * (out_w - len(expected))
+            assert out_s[r].tolist() == expected, f'finish mismatch ratio={ratio} b={b} lmax={lmax_s} r={r}'
+print(f'PASS finish_positions_to_slots zero-recompile + exactness (compiled kernels={_triton_cache_count(dsa._finish_positions_to_slots_kernel)})')
+
+# 4. CUDA graph workspace safety (_LOGITS checked in _decode_ws_ready, capture guard, _PREWARM_MIN_ROWS >= 64)
+assert dsa._PREWARM_MIN_ROWS >= 64, dsa._PREWARM_MIN_ROWS
+saved_logits, saved_long, saved_retired = dict(dsa._LOGITS), dict(dsa._LONG_WS), list(dsa._RETIRED)
+try:
+    dsa._LOGITS.clear()
+    dsa._LONG_WS.clear()
+    dsa._RETIRED.clear()
+    d = torch.device(dev)
+    assert not dsa._decode_ws_ready(d, 6, 512, 64, need_slot1=True), '_decode_ws_ready must check _LOGITS for short lmax'
+    g_err = torch.cuda.CUDAGraph()
+    raised = False
+    try:
+        with torch.cuda.graph(g_err):
+            dsa._decode_logits(d, 6, 512)
+    except RuntimeError as e:
+        raised = 'eager warmup' in str(e)
+    torch.cuda.synchronize()
+    assert raised, '_decode_logits must refuse allocation during CUDA graph capture'
+    assert not dsa._LOGITS, '_decode_logits must not leak graph-pool tensor into _LOGITS'
+    dsa._prewarm_decode_buffers(d, 1, 512, 8)
+    assert dsa._decode_ws_ready(d, 64, 512, 64, need_slot1=True)
+    for b_sz in (1, 6, 48, 64):
+        dsa._decode_logits(d, b_sz, 512)
+    assert len(dsa._RETIRED) == 0, f'unexpected _RETIRED growth up to 64 rows: {len(dsa._RETIRED)}'
+finally:
+    dsa._LOGITS.clear()
+    dsa._LOGITS.update(saved_logits)
+    dsa._LONG_WS.clear()
+    dsa._LONG_WS.update(saved_long)
+    dsa._RETIRED[:] = saved_retired
+print('PASS CUDA-graph decode workspace safety')
+
 print('ALL ds_sm120_indexer_check TESTS PASSED!')

@@ -61,7 +61,7 @@ _SCAN_ROWS = 4096
 _LOGITS: dict[tuple[str, Optional[int]], torch.Tensor] = {}
 _LONG_WS: dict[tuple[str, Optional[int], int], torch.Tensor] = {}
 _RETIRED: list[torch.Tensor] = []
-_PREWARM_MIN_ROWS = 24
+_PREWARM_MIN_ROWS = 64
 
 
 def enabled() -> bool:
@@ -140,6 +140,11 @@ def _decode_logits(dev: torch.device, num_rows: int, max_context_len: int) -> to
     stride = (max(max_context_len, 1) + 3) // 4 * 4
     buf = _LOGITS.get(key)
     if buf is None or buf.numel() < num_rows * stride:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f'xtier sm120_dsa_indexer: paged decode logits workspace needs eager warmup for '
+                f'{num_rows} rows x {stride} cols'
+            )
         need = max(num_rows * stride, 4)
         if buf is not None:
             _RETIRED.append(buf)
@@ -168,7 +173,11 @@ def _decode_long_ws(dev: torch.device, num_rows: int, slot: int = 0) -> torch.Te
 
 
 def _decode_ws_ready(dev: torch.device, num_rows: int, scan_len: int, max_blocks: int, need_slot1: bool) -> bool:
-    """Check whether long-row state buffers are already large enough for a CUDA graph capture."""
+    """Check whether persistent decode scratch buffers are already large enough for a CUDA graph capture."""
+    stride = (max(scan_len, 1) + 3) // 4 * 4
+    lb = _LOGITS.get((dev.type, dev.index))
+    if lb is None or lb.numel() < num_rows * stride:
+        return False
     words = num_rows * _long_words()
     if scan_len > _row_sel_keys():
         b0 = _LONG_WS.get((dev.type, dev.index, 0))
@@ -407,27 +416,29 @@ def paged_mxfp4_topk(
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['BATCH', 'K', 'SENTINEL', 'OUT_WIDTH', 'IDX_STRIDE', 'TABLE_STRIDE', 'PAGE_STRIDE'])
 def _finish_positions_to_slots_kernel(
     Indices,
     Lengths,
     Requests,
     ReqTable,
     Pages,
-    BATCH: tl.constexpr,
-    K: tl.constexpr,
-    SENTINEL: tl.constexpr,
-    OUT_WIDTH: tl.constexpr,
-    IDX_STRIDE: tl.constexpr,
-    TABLE_STRIDE: tl.constexpr,
-    PAGE_STRIDE: tl.constexpr,
+    BATCH,
+    K,
+    SENTINEL,
+    OUT_WIDTH,
+    IDX_STRIDE,
+    TABLE_STRIDE,
+    PAGE_STRIDE,
     RATIO: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
+    row64 = row.to(tl.int64)
     col = tl.arange(0, BLOCK)
-    idx = tl.load(Indices + row * IDX_STRIDE + col, (row < BATCH) & (col < K), SENTINEL)
-    idx = tl.sort(tl.where(idx >= 0, idx, SENTINEL), descending=False)
+    sentinel = SENTINEL.to(tl.int32)
+    idx = tl.load(Indices + row64 * IDX_STRIDE + col, (row < BATCH) & (col < K), sentinel)
+    idx = tl.sort(tl.where(idx >= 0, idx, sentinel), descending=False)
     length = tl.load(Lengths + row, row < BATCH, 0)
     req = tl.load(Requests + row, row < BATCH, 0)
     valid = (row < BATCH) & (col < K) & (idx < length)
@@ -437,7 +448,7 @@ def _finish_positions_to_slots_kernel(
         0,
     )
     tl.store(
-        Pages + row * PAGE_STRIDE + col,
+        Pages + row64 * PAGE_STRIDE + col,
         tl.where(valid, slot.to(tl.int64) // RATIO, -1),
         col < OUT_WIDTH,
     )
@@ -651,6 +662,12 @@ def _dense_consume_decode_hook(original, self, inputs, published):
         return
     bs, lmax, page_rows, data, lens, q_in, q_sf_in, ctx_lens, bt = prep
     assert published.blocks.shape[0] == bs, (published.blocks.shape, bs)
+    scan_len = min(lmax, published.blocks.shape[-1] * self.block_size)
+    if torch.cuda.is_current_stream_capturing():
+        if not _decode_ws_ready(q_in.device, bs, scan_len, 0, need_slot1=False):
+            return original(self, inputs, published)
+    else:
+        _prewarm_decode_buffers(q_in.device, bs, scan_len, self.block_size)
     k = min(inputs.indexer.index_topk, lmax)
     raw_idx = torch.empty((bs, k), dtype=torch.int32, device=q_in.device)
     paged_mxfp4_topk(
