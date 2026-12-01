@@ -66,7 +66,7 @@ CPU 引擎改了的话，再用线程检查（TSan）和内存检查（ASan、UB
 
 ## 3. 整模型回归（Tier 3：最新 3 个主力模型）
 
-Tier 3 全量回归固定覆盖**最新 3 个支持模型**（当前清单：**`hy4flash`（Hunyuan-4-Flash）**、**`ds41`（DeepSeek-V4.1-Flash）**、**`qwen38`（Qwen3.8-Flash）**）；每新增一个新主力模型时滚动替换最旧项。其余模型（如 `glm53` 等）发版前统一走 Tier 2 快速通道（`python tools/fast_verify.py --tier 2 --models fast-track`），不再逐项跑满全量清单。
+Tier 3 全量回归固定覆盖**最新 3 个支持模型**（当前清单：**`inkling2`（Inkling-2-Small）**、**`hy4flash`（Hunyuan-4-Flash）**、**`ds41`（DeepSeek-V4.1-Flash）**）；每新增一个新主力模型时滚动替换最旧项。其余模型（如 `glm53` 等）发版前统一走 Tier 2 快速通道（`python tools/fast_verify.py --tier 2 --models fast-track`），不再逐项跑满全量清单。
 
 以下 3 个主力模型都用启动台默认配置，每项都要通过：
 

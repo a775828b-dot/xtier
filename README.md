@@ -33,7 +33,7 @@ bench/         验收脚本（PPL、照抄、agent_bench、上下文与并发测
 完整部署见[快速开始](docs/quickstart.md)。已有 SGLang 环境时：
 
 ```bash
-git -C /path/to/sglang checkout 4ce41378f9      # 测试过的官方 SGLang main（2026-11-21）
+git -C /path/to/sglang checkout 4f705e351b      # 测试过的官方 SGLang main（2026-12-01）
 SGLANG_BUILD_RUST_EXTS=none pip install -e /path/to/sglang/python
 tools/build_engine.sh /path/to/site-packages/nvidia/cu13   # 编译 CPU 引擎与信箱库
 pip install --no-deps -e .                      # 注册插件入口 sglang.srt.plugins: xtier
@@ -78,7 +78,7 @@ python -m xtier.console --port 8080             # 打开启动台（或直接运
 | CPU | 2× AMD EPYC 9334（共 64 核 128 线程，Zen 4，AVX-512 BF16，8-NUMA NPS4） |
 | 内存 | 384 GiB DDR5（24 通道，系统可用 377 GiB） |
 | 存储 | 4× Samsung 9100 PRO 1 TB（PCIe 5.0 NVMe，冷专家/模型池）· 2× Optane P5800X 400 GB U.2（大嵌入表）· 1× 990 PRO 1 TB |
-| 系统与软件 | Ubuntu 24.04.4 LTS（Linux 7.0）· NVIDIA 595.99.02 · CUDA 13.0 · PyTorch 2.14.1 · SGLang main `4ce41378f9` |
+| 系统与软件 | Ubuntu 24.04.4 LTS（Linux 7.0）· NVIDIA 595.99.02 · CUDA 13.0 · PyTorch 2.14.1 · SGLang main `4f705e351b` |
 
 ## 测速
 
@@ -162,6 +162,7 @@ SGLang M3.1 分支（PR #45925），64K 会话加速包对比官方代码 + 必�
 
 ## 版本更新
 
+- **2026-12-02（v0.1.15）**：跟进官方 SGLang main `4f705e351b`（`4ce41378f9` 之后 708 个提交，更新 `flashinfer-python 0.7.5.post1`、`sgl-deepseek-recipe 0.2.2`、`xgrammar 0.2.9`），并打包发布 **DeepSeek V4.1 SM120 融合 MXFP4 DSA 索引器**（520K 冷预填升至 **9,409 tok/s**、520K decode 降至 **29.41 ms/步**，`agent_bench` 一轮达 **191.4 tok/s**）、**锁页预算守卫 + 冷存储 `flock`/CRC 校验 + 单 NUMA 4 盘条带** 与 **2× L20 TP=2 启动台卡片**（#21）。零补丁适配上游：`hy4_flash/dfly.py` 切至挂钩上游原生 `HYV4FlashDFly` / `DFlyWorkerV2`（净删 1,250+ 行镜像并自动绕过上游 `DFlyWorkerV2.alloc_memory_pool` 遗漏 `sampling_params_pool` 缺陷）、退役已上游化的 `FlashIndexPool._select` 与 `Inkling2VisionAttention` 钩子、适配 `Inkling2Attention` `ModuleList` / `Inkling2Experts` 新属性 / `Qwen4Exp` `tokens_per_seq` 与 `in_graph` / Universal Recall `facts.all_greedy`。全量 36 项单测、5 模型（DS4.1 / Hy4-Flash / Inkling-2 Tier 3 全量 + Qwen3.8 / GLM-5.3 Tier 2 快检）、SM86 模拟与干净 checkout 演练全过。[报告](docs/reports/2026-12-02-sglang-4f705e3.md)
 - **2026-11-28（v0.1.14）**：① **通用上下文草稿检索（Universal Recall）与零同步 GPU 后缀续写（`propose_after`）**（`xtier/packs/speculative/recall/`）：将 Recall 从 DeepSeek 专属抽离为通用模块，覆盖全部 3 类投机框架（DSpark / EAGLE / DFly2 CUDA 图内融合），默认对 Qwen3.8 / GLM-5.3 / Hy4-Flash / Inkling-2 / MiniMax / DS4.1 开启（`XTIER_RECALL=1`），主模型逐词验证 100% 无损；② **DeepSeek V4.1 mHC Prefill 原地写回与显存双防线**：新增融合 Triton 原地内核 `mhc_post_combine_norm_prefill_inplace`（`XTIER_DS_MHC_INPLACE=1`，48K 实省 `1.56 GiB` 峰值显存），修复 `xtier/cache/elastic.py` 暖池尾块低估冷启峰值的弹性悬崖，并引入 `0.009 ms` 动态 PyTorch 分配器水位墙（`XTIER_CACHE_ELASTIC_TORCH_GUARD_GIB=1.6`，遇真正 OOM 自动放开回退），将 DS4.1 默认热槽从 `48K/35、32K/43` 提升至 `48K/37、32K/44`，全程 500K 显存峰值稳守 `69.52 GiB`（`1.60 GiB` 真实可用余量，0 次 OOM 告警）；③ **300W 全模型官方重测刷新**：DS4.1 `agent_bench` 169 请求合计 `163.9 → 174.0 tok/s`（`27.6 ms/步`，次轮长回复 `158.0`、64K/500K 冷预填 `8,024 / 9,103`），GLM-5.3 长回复破百 `97.6 → 101.0 tok/s`（全部 `105.5`），Inkling-2 `bs=2` `78.4 → 81.1`（稳态 `89.8`）、热态 agent 长回复 `73.6 tok/s`，Hy4-Flash `bs=4` `186.8–190.4 → 194.4`（稳态 `225.5`）。
 - **2026-11-28（v0.1.13）**：新增三项零 SGLang 补丁稳定性与冷启动修复：① `XTIER_KV_OFFLOAD=1` 下的 HiCache 混合驻留/落盘前缀过度承诺修复（仅统计已驱逐节点，并在上游未合入前锁定 Python `TreeCore` 防止 Rust `full.rs` 绕过）；② `SWAComponent.prepare_for_caching_req` 完整 span Radix 插入修复（消除新会话部分命中旧 SWA-less 前缀后的缓存冻结死点）；③ `EagleDraftWorker._capture_cuda_graphs` 启动期 Eager 草稿核与 QSA 多步草稿图元数据预热（`XTIER_DRAFT_PREWARM=1` 默认开启，消除首步 ~500 ms `cuModuleLoadData` 卡顿与 TP>1 死锁，零修改 `eagle.py` 规避越界读）。
 - **2026-11-26（v0.1.12）**：修复一些 bug。
@@ -171,7 +172,6 @@ SGLang M3.1 分支（PR #45925），64K 会话加速包对比官方代码 + 必�
 - **2026-11-24**：DeepSeek V4.1 与通用层新一轮 100% 无损提速（24-token 权重复用、43 层 FP8 `wo_a`、写回融合、SM120 Eager MXFP8 快分发），500K 冷 prefill 双破 9,000 tok/s，4 并发新写达 268 tok/s。
 - **2026-11-23（v0.1.9）**：新增 **Hunyuan-4-Flash NVFP4** 零补丁加速包与原生 5 层 DFly2 投机解码（1M 混合 NVFP4 KV 7.95 GB，bs=1 92.1 / bs=4 190 tok/s），上线 `tools/fast_verify.py` 三层快速验证，合入社区 L20（SM89）等 PR（#18/#7/#19）。
 - **2026-11-22（v0.1.8）**：跟进官方 SGLang `4ce41378f9`，打包 9,000+ 无损 prefill / 1.1 s 工具回传优化与默认 CPU 多模态解码限流。[报告](docs/reports/2026-11-22-sglang-4ce4137.md) · [9K 报告](docs/reports/2026-11-19-lossless-9k-prefill.md)
-- **2026-11-18（v0.1.7）**：全链路无损 prefill 融合、Engram 跨块预热与 DSpark 上下文草稿检索（Recall，agent 全请求 180.4 tok/s）。[报告](docs/reports/2026-11-18-lossless-prefill-recall.md)
 
 更早的版本更新与完整细节见 [docs/changelog.md](docs/changelog.md)。
 

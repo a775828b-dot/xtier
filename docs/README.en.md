@@ -33,7 +33,7 @@ bench/         Acceptance benchmarks (PPL, verbatim copy, agent_bench, context &
 See [Quick start](quickstart.en.md) for a full setup. With an existing SGLang environment:
 
 ```bash
-git -C /path/to/sglang checkout 4ce41378f9      # tested upstream SGLang main (2026-11-21)
+git -C /path/to/sglang checkout 4f705e351b      # tested upstream SGLang main (2026-12-01)
 SGLANG_BUILD_RUST_EXTS=none pip install -e /path/to/sglang/python
 tools/build_engine.sh /path/to/site-packages/nvidia/cu13
 pip install --no-deps -e .
@@ -74,7 +74,7 @@ All benchmarks and regressions below were measured on this single-node host:
 | CPU | 2× AMD EPYC 9334 (64 cores / 128 threads total, Zen 4, AVX-512 BF16, 8-NUMA NPS4) |
 | Memory | 384 GiB DDR5 (24-channel, 377 GiB usable) |
 | Storage | 4× Samsung 9100 PRO 1 TB (PCIe 5.0 NVMe, cold/model pool) · 2× Optane P5800X 400 GB U.2 (embedding tables) · 1× 990 PRO 1 TB |
-| OS & Stack | Ubuntu 24.04.4 LTS (Linux 7.0) · NVIDIA 595.99.02 · CUDA 13.0 · PyTorch 2.14.1 · SGLang main `4ce41378f9` |
+| OS & Stack | Ubuntu 24.04.4 LTS (Linux 7.0) · NVIDIA 595.99.02 · CUDA 13.0 · PyTorch 2.14.1 · SGLang main `4f705e351b` |
 
 ## Speed
 
@@ -158,6 +158,7 @@ When multi-session switching or concurrency overflows the GPU KV pool, XTier sup
 
 ## Recent changes
 
+- **2026-12-02 (v0.1.15)**: tracks upstream SGLang main `4f705e351b` (708 commits after `4ce41378f9`; updates `flashinfer-python 0.7.5.post1`, `sgl-deepseek-recipe 0.2.2`, `xgrammar 0.2.9`) and bundles the **DeepSeek V4.1 SM120 fused MXFP4 DSA indexer** (520K cold prefill **9,409 tok/s**, 520K decode **29.41 ms/step**, round-1 `agent_bench` **191.4 tok/s**), **host pin budget guard + cold-store `flock`/CRC validation + single-NUMA 4-drive striping**, and the community **2× L20 TP=2 console card** (#21). Zero-patch upstream adaptations: refactors `hy4_flash/dfly.py` to hook upstream builtin `HYV4FlashDFly`/`DFlyWorkerV2` (-1,250 lines, including a forward-compatible workaround for upstream's missing `sampling_params_pool` kwarg), retires upstreamed `FlashIndexPool._select` and `Inkling2VisionAttention` hooks, and adapts `Inkling2Attention` `ModuleList`, `Inkling2Experts` attributes, `Qwen4Exp` `tokens_per_seq`/`in_graph`, and Universal Recall `facts.all_greedy`. Verified across all 36 Tier 0/1 checks, full Tier 3 on DS4.1 / Hy4-Flash / Inkling-2, Tier 2 fast-track on Qwen3.8 / GLM-5.3, SM86 emulation, and clean checkout rehearsal. [Report (ZH)](reports/2026-12-02-sglang-4f705e3.md)
 - **2026-11-28 (v0.1.14)**: (1) **Universal Context Recall & zero-sync GPU `propose_after`** (`xtier/packs/speculative/recall/`): refactors Recall out of `deepseek_v4` into a shared subsystem serving all three speculative worker families (DSpark / EAGLE / in-graph DFly2), enabled by default (`XTIER_RECALL=1`) across Qwen3.8, GLM-5.3, Hy4-Flash, Inkling-2, MiniMax, and DS4.1 with 100% lossless target verification; (2) **DeepSeek V4.1 mHC prefill in-place writeback & dual VRAM guard**: adds fused Triton `mhc_post_combine_norm_prefill_inplace` (`XTIER_DS_MHC_INPLACE=1`, saving `1.56 GiB` live 48K peak), fixes `xtier/cache/elastic.py` monotonic predict lower-bound cliff, and adds a `0.009 ms` dynamic PyTorch allocator cap (`XTIER_CACHE_ELASTIC_TORCH_GUARD_GIB=1.6`, auto-relaxed on true OOM), raising DS4.1 defaults from `48K/35, 32K/43` to `48K/37, 32K/44` while keeping full-500K peak at `69.52 GiB` (`1.60 GiB` usable free, 0 OOM warnings); (3) **300W official benchmark refresh**: DS4.1 `agent_bench` all 169 requests `163.9 → 174.0 tok/s` (`27.6 ms/step`, R2 long `158.0`, 64K/500K prefill `8,024 / 9,103`), GLM-5.3 long replies `97.6 → 101.0 tok/s` (all `105.5`), Inkling-2 `bs=2` `78.4 → 81.1` (steady `89.8`) & warm agent `73.6 tok/s`, Hy4-Flash `bs=4` `186.8–190.4 → 194.4` (steady `225.5`).
 - **2026-11-28 (v0.1.13)**: adds three zero-patch SGLang stability & cold-start fixes: (1) HiCache mixed device/host prefix promise guard under `XTIER_KV_OFFLOAD=1` (counts only evicted nodes and pins Python `TreeCore` until upstream fixes Rust `full.rs`); (2) SWA radix full-span insert fix (`SWAComponent.prepare_for_caching_req`) preventing prefix-cache freeze after partial SWA-less matches; (3) startup eager draft-step kernel and cloned-buffer QSA draft-graph metadata prewarm (`XTIER_DRAFT_PREWARM=1` default, eliminating first-step ~500 ms `cuModuleLoadData` stalls and TP>1 deadlocks).
 - **2026-11-26 (v0.1.12)**: bug fixes.
@@ -167,7 +168,6 @@ When multi-session switching or concurrency overflows the GPU KV pool, XTier sup
 - **2026-11-24**: 100% lossless DeepSeek V4.1 & core speedups (24-token weight reuse, 43-layer FP8 `wo_a`, fused writeback, SM120 eager MXFP8), pushing 500K cold prefill >9,000 tok/s and 4-way fresh decode to 268 tok/s.
 - **2026-11-23 (v0.1.9)**: adds zero-patch **Hunyuan-4-Flash NVFP4** pack & native 5-layer DFly2 speculative decoding (1M NVFP4 KV 7.95 GB, bs=1 92.1 / bs=4 190 tok/s), `tools/fast_verify.py` 3-tier verification, and community SM89 L20 PRs (#18/#7/#19).
 - **2026-11-22 (v0.1.8)**: tracks upstream SGLang `4ce41378f9`, shipping 9,000+ lossless prefill / 1.1 s tool turns and default CPU multimodal decoding. [Report](reports/2026-11-22-sglang-4ce4137.md) · [9K report](reports/2026-11-19-lossless-9k-prefill.md)
-- **2026-11-18 (v0.1.7)**: lossless prefill fusion, cross-chunk Engram lookahead, and DSpark context Recall (180.4 tok/s across all agent requests). [Report](reports/2026-11-18-lossless-prefill-recall.md)
 
 Earlier releases and full technical notes: [docs/changelog.md](docs/changelog.md) (ZH).
 
