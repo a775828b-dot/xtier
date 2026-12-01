@@ -495,6 +495,15 @@ def _plan_on_rank0(batch, bs: int, gamma: int):
     return arr, any_plan, width
 
 
+def _is_all_greedy(si, default: bool = True) -> bool:
+    if si is None:
+        return default
+    facts = getattr(si, 'facts', None)
+    if facts is not None and hasattr(facts, 'all_greedy'):
+        return bool(facts.all_greedy)
+    return bool(getattr(si, 'is_all_greedy', default))
+
+
 # ==================== Adapter 1: DSparkWorkerV2 (DS4.1, Inkling-2, MiniMax) ====================
 
 def _participates_dspark(kw, out) -> bool:
@@ -510,7 +519,7 @@ def _participates_dspark(kw, out) -> bool:
         return False
     dblk = getattr(out, "draft_block", None)
     si = kw.get("sampling_info")
-    if si is not None and not getattr(si, "is_all_greedy", False):
+    if si is not None and not _is_all_greedy(si, False):
         if not nongreedy_enabled():
             return False
         cl = getattr(dblk, "corrected_logits", None)
@@ -537,7 +546,7 @@ def _on_dspark_propose(worker, kw, out) -> None:
         arr, any_plan, width = _plan_on_rank0(batch, bs, gamma)
 
     si = kw.get("sampling_info")
-    is_greedy = si is None or bool(getattr(si, "is_all_greedy", True))
+    is_greedy = _is_all_greedy(si, True)
     mm = chain_min_match(greedy=is_greedy)
     gpu_pool = _get_gpu_pool(dt.device) if (mm > 0 and chain_enabled()) else None
     any_gpu_chain = False
@@ -673,7 +682,7 @@ def on_eagle_verify(worker, batch) -> bool:
     steps = width - 1
 
     si = getattr(batch, "sampling_info", None)
-    is_greedy = si is None or bool(getattr(si, "is_all_greedy", True))
+    is_greedy = _is_all_greedy(si, True)
     draft_probs = getattr(vi, "draft_probs", None)
     if not is_greedy:
         if not nongreedy_enabled():
@@ -784,7 +793,7 @@ def prepare_dfly_step(dfly, batch, gamma: int) -> None:
     reqs = getattr(batch, "reqs", None)
     bs = len(reqs) if reqs else 0
     si = getattr(batch, "sampling_info", None)
-    is_greedy = si is None or bool(getattr(si, "is_all_greedy", True))
+    is_greedy = _is_all_greedy(si, True)
 
     if (
         not enabled()

@@ -14,6 +14,8 @@ import argparse
 import json
 import math
 import os
+import time
+import urllib.error
 import urllib.request
 
 from transformers import AutoTokenizer
@@ -48,9 +50,20 @@ for name, path in corpora.items():
         s = ids[i * stride: i * stride + A.tokens]
         if len(s) == A.tokens:
             segs.append((name, i, s))
+def _flush_cache(port):
+    for attempt in range(25):
+        try:
+            urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{port}/flush_cache', b''), timeout=60).read()
+            return
+        except urllib.error.HTTPError as e:
+            if e.code != 400 or attempt == 24:
+                raise
+            time.sleep(0.25)
+
+
 rows, tops = [], []
 for name, i, s in segs:
-    urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{A.port}/flush_cache', b''), timeout=60)
+    _flush_cache(A.port)
     # the segment's first token stays unscored, as without a prefix
     body = dict(input_ids=prefix + s, sampling_params=dict(max_new_tokens=1, temperature=0),
                 return_logprob=True, logprob_start_len=len(prefix) + 1 if prefix else 0)

@@ -286,7 +286,7 @@ def check_dfly():
     dfly._register_dfly()
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
     algo = SpeculativeAlgorithm.from_string('DFLY')
-    if not algo.is_dfly() or not algo.supports_overlap:
+    if not algo.is_dfly() or not getattr(algo, 'supports_overlap', True):
         _fail(f'DFLY registration check failed: {algo!r}')
     print('  dfly (config + draft_topk + fp8_lmhead_argmax + conf_truncate + registration): ok')
 

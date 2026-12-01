@@ -395,7 +395,7 @@ def test_dspark_adapter():
         confidence=conf,
     )
     worker = types.SimpleNamespace(_verify_epilogue=types.SimpleNamespace(draft_tokens_buf=epi_buf))
-    kw = {"batch": batch, "bs": bs, "sampling_info": types.SimpleNamespace(is_all_greedy=False)}
+    kw = {"batch": batch, "bs": bs, "sampling_info": types.SimpleNamespace(facts=types.SimpleNamespace(all_greedy=False))}
 
     runtime._on_dspark_propose(worker, kw, out)
     torch.cuda.synchronize()
@@ -483,7 +483,7 @@ def test_eagle_adapter_and_truncate():
             dtype=torch.int64,
             device=dev,
         ),
-        sampling_info=types.SimpleNamespace(is_all_greedy=False),
+        sampling_info=types.SimpleNamespace(facts=types.SimpleNamespace(all_greedy=False)),
     )
 
     assert recall.on_eagle_verify(None, batch) is True
@@ -518,7 +518,7 @@ def test_eagle_adapter_and_truncate():
         spec_info=vi_q,
         reqs=[r0],
         seq_lens=torch.tensor([len(r0.origin_input_ids) - 1], dtype=torch.int64, device=dev),
-        sampling_info=types.SimpleNamespace(is_all_greedy=True),
+        sampling_info=types.SimpleNamespace(facts=types.SimpleNamespace(all_greedy=True)),
     )
     assert recall.on_eagle_verify(None, batch_q) is True
     torch.cuda.synchronize()
@@ -570,7 +570,7 @@ def test_dfly_adapter_inside_cuda_graph():
     batch = types.SimpleNamespace(
         reqs=[r0, r1, r2],
         has_grammar=False,
-        sampling_info=types.SimpleNamespace(is_all_greedy=True),
+        sampling_info=types.SimpleNamespace(facts=types.SimpleNamespace(all_greedy=True)),
     )
     recall.prepare_dfly_step(dfly, batch, gamma)
     block_ids.copy_(torch.tensor(
@@ -604,7 +604,7 @@ def test_dfly_adapter_inside_cuda_graph():
     batch_ng = types.SimpleNamespace(
         reqs=[r0, r1, r1b],
         has_grammar=False,
-        sampling_info=types.SimpleNamespace(is_all_greedy=False),
+        sampling_info=types.SimpleNamespace(facts=types.SimpleNamespace(all_greedy=False)),
     )
     recall.prepare_dfly_step(dfly, batch_ng, gamma)
     block_ids.copy_(torch.tensor(

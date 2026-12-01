@@ -32,7 +32,8 @@ def _columns(state, x, offsets, length):
 
 def _blocked(self, batch, tokens):
     return (BLOCK > 0 and tokens > BLOCK and not batch.use_decode_fast_path and not batch.mode.is_target_verify()
-            and batch.lengths.shape[0] == 1 and batch.row_width == tokens)
+            and batch.lengths.shape[0] == 1
+            and getattr(batch, 'tokens_per_seq', getattr(batch, 'row_width', None)) == tokens)
 
 
 def ple_forward(original, self, hidden_states, forward_batch, batch):

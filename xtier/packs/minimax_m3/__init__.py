@@ -68,7 +68,11 @@ def m31_branch():
     except (ImportError, ValueError):
         return False
     roots = list(spec.submodule_search_locations or []) if spec else []
-    return any(os.path.exists(os.path.join(r, 'layers', 'quantization', 'minimax_m3_nvfp4.py')) for r in roots)
+    return any(
+        os.path.exists(os.path.join(r, 'layers', 'quantization', 'minimax_m3_nvfp4.py'))
+        and os.path.exists(os.path.join(r, 'layers', 'attention', 'minimax_sparse_backend.py'))
+        for r in roots
+    )
 
 
 def kv_fp4_enabled():

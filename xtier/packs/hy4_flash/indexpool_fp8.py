@@ -1,15 +1,12 @@
-"""Native FP8 tensor-core IndexPool logits + length-aware decode top-k for Hunyuan-4-Flash on SM89+
+"""Native FP8 tensor-core IndexPool logits for Hunyuan-4-Flash on SM89+
 (``XTIER_HY4_INDEXPOOL_FP8=1``).
 
-1. Upstream ``hy4_flash_indexpool.py`` casts both ``q_fp8`` and pooled ``k_fp8`` from ``float8_e4m3fn``
-   to ``bfloat16`` before ``tl.dot(q, tl.trans(k))``. Every E4M3 value is exact in BF16, so on SM89+
-   with native FP8 tensor cores (``HW_FP8``) keeping both operands in ``float8e4nv`` computes the same
-   FP32 inner products at 2x tensor-core throughput and half the register/SMEM footprint.
-2. Length-aware decode top-k (mirrors upstream SGLang PR #52400): during decode and DFly target
-   verify, CUDA graphs size the IndexPool logits width to the full context length (262,144 groups at
-   1M context). Instead of filling the padded tail with ``-inf`` and running full-width ``top_k``,
-   score only each row's active groups ``[0, upper)``, record ``lengths[r] = min(upper, G)``, and call
-   ``flashinfer.topk.top_k_ragged_transform(..., dsa_graph_safe=True)``.
+Upstream ``hy4_flash_indexpool.py`` casts both ``q_fp8`` and pooled ``k_fp8`` from ``float8_e4m3fn``
+to ``bfloat16`` before ``tl.dot(q, tl.trans(k))``. Every E4M3 value is exact in BF16, so on SM89+
+with native FP8 tensor cores (``HW_FP8``) keeping both operands in ``float8e4nv`` computes the same
+FP32 inner products at 2x tensor-core throughput and half the register/SMEM footprint. Length-aware
+decode top-k (``lengths=`` + ``top_k_ragged_transform``) is now native in upstream
+``FlashIndexPool._select`` (SGLang PR #52400) and invokes this hook directly.
 """
 
 import os
@@ -21,7 +18,6 @@ import triton.language as tl
 from xtier.arch import HW_FP8
 
 TARGET = 'sglang.kernels.ops.attention.dsa.hy4_flash_indexpool.indexpool_logits'
-SELECT_TARGET = 'sglang.srt.models.hunyuan_v4_flash.FlashIndexPool._select'
 _DECODE_PROGRAMS_PER_ROW = 64
 
 
@@ -254,48 +250,6 @@ def _indexpool_logits(original, q_fp8, weights, pages, row_to_batch, positions, 
     )
 
 
-def _indexpool_select_ragged(original, self, layout, q_fp8, weights, decode):
-    if not decode or not HW_FP8 or q_fp8.dtype != torch.float8_e4m3fn or q_fp8.shape[1] < 16:
-        return original(self, layout, q_fp8, weights, decode=decode)
-    positions = layout.positions
-    rows = positions.shape[0]
-    num_groups = triton.cdiv(layout.max_tokens // self.ratio, 128) * 128
-    count = min(self.group_budget, num_groups)
-    if rows == 0 or count <= 0:
-        return original(self, layout, q_fp8, weights, decode=decode)
-
-    from flashinfer.topk import top_k_ragged_transform
-    from sglang.kernels.ops.attention.dsa import hy4_flash_indexpool as indexpool_kernels
-    from sglang.srt.models.hunyuan_v4_flash import _ragged_offsets
-
-    pages = layout.metadata.get_page_table_64()
-    row_to_batch = layout.row_to_batch.contiguous()
-    buf, page_size = self._index_buffer()
-    lengths = torch.empty((rows,), dtype=torch.int32, device=positions.device)
-    logits = indexpool_logits_fp8(
-        q_fp8, weights, pages, row_to_batch, positions, buf, page_size, num_groups, lengths=lengths
-    )
-    picked = top_k_ragged_transform(
-        logits,
-        torch.zeros_like(lengths),
-        lengths,
-        count,
-        dsa_graph_safe=True,
-    )
-    # Upstream indexpool_expand filters by (val > -inf) & (group >= 0); top_k_ragged_transform marks
-    # empty slots with group = -1, so zero values preserve exact masking with zero extra kernel.
-    return indexpool_kernels.indexpool_expand(
-        picked,
-        torch.zeros_like(picked, dtype=torch.float32),
-        positions,
-        pages,
-        row_to_batch,
-        _ragged_offsets(layout),
-        self.index_topk,
-    )
-
-
 def install(registry, hook_type):
     if HW_FP8 and os.environ.get('XTIER_HY4_INDEXPOOL_FP8', '1') != '0':
         registry.register(TARGET, _indexpool_logits, hook_type.AROUND)
-        registry.register(SELECT_TARGET, _indexpool_select_ragged, hook_type.AROUND)

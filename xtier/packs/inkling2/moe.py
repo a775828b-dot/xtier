@@ -449,17 +449,24 @@ def _experts_init(original, self, config_obj, num_experts, checkpoint_prefix, qu
     self.quantize_w13 = True
     self.quantize_w2 = True
     self._nvfp4_scale_shapes = {}
+    self.hip = False
     self.gate_cap, self.up_cap = config_obj.mlp_gate_softcap, config_obj.mlp_up_softcap
-    self.sm90 = False
+    self.multicast_combine = False
     self.output_sizes = {'w13': 2 * config_obj.intermediate_size, 'w2': config_obj.hidden_size}
     self._marlin = {}
+    self._identity = None
     self.top_k = config_obj.num_experts_per_tok
     self.route_scale = config_obj.route_scale
     self.mega = None
+    self._mega_padded = None
     self.w13_cutlass_scale = None
     self.w2_cutlass_scale = None
+    self.w13_cute_scale = None
+    self.w2_cute_scale = None
     self._routed_kernels = None
     self._lacks_routed_kernels = False
+    self.native_sm120 = False
+    self.use_marlin = False
 
     backend = Inkling2LayerBackend(
         cfg, layer_id, num_experts, config_obj.hidden_size, config_obj.intermediate_size,

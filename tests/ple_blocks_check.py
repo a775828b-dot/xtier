@@ -60,7 +60,7 @@ def run(fn, hidden, embeddings, track_offset):
     T = hidden.shape[0]
     mode = SimpleNamespace(is_target_verify=lambda: False, is_decode=lambda: False)
     batch = SimpleNamespace(processed_tokens=T, physical_tokens=T, use_decode_fast_path=False, mode=mode,
-                            lengths=torch.tensor([T], device='cuda'), row_width=T,
+                            lengths=torch.tensor([T], device='cuda'), tokens_per_seq=T,
                             req_indices=torch.zeros(T, dtype=torch.long, device='cuda'),
                             token_offsets=torch.arange(T, device='cuda'),
                             valid_tokens=torch.ones(T, dtype=torch.bool, device='cuda'),

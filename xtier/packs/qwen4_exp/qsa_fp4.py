@@ -256,7 +256,7 @@ def paged_attention(original, self, q, layer, forward_batch, topk_indices):
                                           topk)
         capacity = self._cuda_graph_max_tokens * topk if metadata.is_cuda_graph else batch * topk
         packed_k, packed_v = self._get_fa2_scratch(capacity, k_buffer.shape[1], k_buffer.shape[2], q.dtype,
-                                                   k_buffer.device)
+                                                   k_buffer.device, in_graph=metadata.is_cuda_graph)
         rows = metadata.row_req_pool_indices
         qwen_sparse_kv_extraction_compact_triton(
             k_buffer, v_buffer, self.req_to_token_pool.req_to_token,

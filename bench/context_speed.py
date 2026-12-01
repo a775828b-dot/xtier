@@ -17,6 +17,7 @@ import argparse
 import json
 import statistics
 import time
+import urllib.error
 import urllib.request
 
 from transformers import AutoTokenizer
@@ -55,7 +56,14 @@ def chat(n, max_tokens, start=0, flush=True):
                 max_tokens=max_tokens, stream=True, stream_options={'include_usage': True},
                 return_spec_tokens_details=True)
     if flush:
-        post('/flush_cache').read()
+        for attempt in range(25):
+            try:
+                post('/flush_cache').read()
+                break
+            except urllib.error.HTTPError as e:
+                if e.code != 400 or attempt == 24:
+                    raise
+                time.sleep(0.25)
     return time.time(), post('/v1/chat/completions', body, timeout=3600)
 
 

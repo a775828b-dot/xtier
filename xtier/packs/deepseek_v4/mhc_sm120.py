@@ -394,8 +394,10 @@ def _autotune_prefill_cutlass_hook(original, self, num_tokens: int, *, dtype: to
     tuned = original(self, num_tokens, dtype=dtype)
     if tuned or getattr(self.config, 'model_type', None) != 'deepseek_v41':
         return tuned
+    from flashinfer.fused_moe.utils import map_to_hybrid_bucket_uncapped
     from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 
+    num_tokens = map_to_hybrid_bucket_uncapped(num_tokens)
     seen = set()
     for layer in self.model.modules():
         method = getattr(layer, 'quant_method', None)
