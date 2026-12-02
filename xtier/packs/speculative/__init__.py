@@ -75,9 +75,11 @@ def _renorm(original, next_token_logits, sampling_info, use_rejection_sampling, 
 
 
 def install(registry, hook_type):
-    from xtier.packs.speculative import dspark_truncate, recall
+    from xtier.packs.speculative import dspark_online, dspark_truncate, recall, thinking_grammar
 
     dspark_truncate.install(registry, hook_type)
+    dspark_online.install(registry, hook_type)
+    thinking_grammar.install(registry, hook_type)
     recall.install(registry, hook_type)
     hot_rs = os.environ.get('XTIER_SPEC_HOT_RS', '1') != '0'
     if hot_rs:

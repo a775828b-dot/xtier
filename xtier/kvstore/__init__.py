@@ -11,6 +11,7 @@ Model-agnostic by construction: contains zero model-name branches. Controlled vi
   XTIER_KV_REGION_MIB=256     Ring recycle region size in MiB
   XTIER_KV_RELOCATE_PCT=50    Max percentage of a region relocated for CLOCK hot entries on recycle
   XTIER_KV_STRICT_COVERAGE=1  Require exact device->host data_ptr() coverage check at attach (default 1)
+  XTIER_KV_COMPRESS=0         Enable zero-VRAM 2-byte shuffle + LZ4 lossless compression (default 0)
 """
 
 from __future__ import annotations
@@ -114,3 +115,7 @@ def sglang_args(staging: int | None = None, ratio: float | None = None) -> list[
         '--hicache-storage-backend', 'dynamic',
         '--hicache-storage-backend-extra-config', extra,
     ]
+
+
+def compress() -> bool:
+    return os.environ.get('XTIER_KV_COMPRESS', '0') == '1'

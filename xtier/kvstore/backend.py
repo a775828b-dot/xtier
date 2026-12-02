@@ -63,37 +63,75 @@ class XTierNVMeStorage(HiCacheStorage):
         self._disabled_reason: Optional[str] = None
         self._store: Optional[NativeKVStore] = None
 
-        if storage_config.tp_size > 1:
-            self.disable(f'v1 supports tp_size=1 only (got tp_size={storage_config.tp_size})')
+        import os
+        from pathlib import Path
+
+        tp_size = max(1, int(storage_config.tp_size))
+        tp_rank = int(storage_config.tp_rank)
+        dp_rank = int(getattr(storage_config, 'dp_rank', 0) or 0)
+        if not (0 <= tp_rank < tp_size):
+            self.disable(f'invalid tp_rank={tp_rank} for tp_size={tp_size}')
             return
 
-        dirs = self._resolve_paths()
+        raw_dirs = self._resolve_paths()
+        if tp_size == 1 and dp_rank == 0:
+            dirs = raw_dirs
+        else:
+            tag = f'dp{dp_rank}.tp{tp_size}.r{tp_rank}' if dp_rank else f'tp{tp_size}.r{tp_rank}'
+            dirs = [
+                str(Path(d).with_name(f'{Path(d).stem}.{tag}.dat')) if Path(d).suffix == '.dat'
+                else str(Path(d) / f'pool.{tag}.dat')
+                for d in raw_dirs
+            ]
+
         total_gib = int(self.extra_config.get('size_gib', kv_cfg.size_gib()))
-        bytes_per_drive = (total_gib * (1024 ** 3)) // max(1, len(dirs))
         region_mib = int(self.extra_config.get('region_mib', kv_cfg.region_mib()))
-        write_qd = int(self.extra_config.get('write_qd', kv_cfg.write_qd()))
-        read_qd = int(self.extra_config.get('read_qd', kv_cfg.read_qd()))
+        region_bytes = region_mib * 1024 * 1024
+        bytes_per_drive = (total_gib * (1024 ** 3)) // max(1, len(dirs) * tp_size)
+        if tp_size > 1 and bytes_per_drive < 4 * region_bytes:
+            bytes_per_drive = 4 * region_bytes
+
+        # Under TP > 1 on discrete PCIe, scale per-rank default QD so aggregate PCIe burst matches single-rank.
+        if 'write_qd' in self.extra_config:
+            write_qd = int(self.extra_config['write_qd'])
+        elif tp_size > 1 and 'XTIER_KV_WRITE_QD' not in os.environ:
+            write_qd = max(1, kv_cfg.write_qd() // tp_size)
+        else:
+            write_qd = kv_cfg.write_qd()
+
+        if 'read_qd' in self.extra_config:
+            read_qd = int(self.extra_config['read_qd'])
+        elif tp_size > 1 and 'XTIER_KV_READ_QD' not in os.environ:
+            read_qd = max(8, kv_cfg.read_qd() // (2 * tp_size))
+        else:
+            read_qd = kv_cfg.read_qd()
+
         relocate_pct = int(self.extra_config.get('relocate_pct', kv_cfg.relocate_pct()))
+        compress = bool(self.extra_config.get('compress', kv_cfg.compress()))
 
         try:
             self._store = NativeKVStore(
                 dirs,
                 bytes_per_drive,
-                region_bytes=region_mib * 1024 * 1024,
+                region_bytes=region_bytes,
                 write_qd=write_qd,
                 read_qd=read_qd,
                 relocate_pct=relocate_pct,
                 pin_numa=True,
+                compress=compress,
             )
             atexit.register(self.close)
             logger.info(
-                'xtier kvstore: opened %d drives x %.1f GiB (total %.1f GiB, region=%d MiB, write_qd=%d, read_qd=%d)',
+                'xtier kvstore: opened %d drives x %.1f GiB (tp=%d/%d, total %.1f GiB, region=%d MiB, write_qd=%d, read_qd=%d, compress=%d)',
                 len(dirs),
                 bytes_per_drive / (1024 ** 3),
+                tp_rank,
+                tp_size,
                 (bytes_per_drive * len(dirs)) / (1024 ** 3),
                 region_mib,
                 write_qd,
                 read_qd,
+                int(compress),
             )
         except Exception as e:
             self.disable(f'failed to open native NVMe store: {e}')

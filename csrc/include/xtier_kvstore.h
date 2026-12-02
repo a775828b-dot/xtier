@@ -34,7 +34,7 @@ typedef struct xtier_kv_config {
     uint32_t bounce_bytes;      // default 32 MiB per drive
     uint32_t relocate_pct;      // default 50 (max % of region_bytes relocated per recycle)
     uint32_t ring_depth;        // default 128
-    uint32_t flags;             // bit 0: pin_numa (default 1)
+    uint32_t flags;             // bit 0: pin_numa (default 1); bit 1: compress (Byte-Shuffle + LZ4, default 0)
 } xtier_kv_config_t;
 
 typedef struct xtier_kv_stats {

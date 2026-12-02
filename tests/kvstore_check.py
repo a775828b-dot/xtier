@@ -86,12 +86,34 @@ def main():
     try:
         dirs = [str(tmp / f'd{i}') for i in range(4)]
 
-        # 1. TP > 1 gracefully disables
-        cfg_tp2 = make_config(dirs, tp_size=2)
-        cfg_tp2.extra_config['size_gib'] = 1
-        st_tp2 = XTierNVMeStorage(cfg_tp2)
-        _check(st_tp2.disabled, 'tp_size=2 must disable v1 offload')
-        st_tp2.close()
+        # 1. TP=2 multi-rank sharding & concurrent isolation (rank 0 and rank 1 share dirs without flock conflict)
+        cfg_r0 = make_config(dirs, tp_size=2)
+        cfg_r0.tp_rank = 0
+        cfg_r0.extra_config = {'paths': dirs, 'size_gib': 1, 'region_mib': 16}
+        cfg_r1 = make_config(dirs, tp_size=2)
+        cfg_r1.tp_rank = 1
+        cfg_r1.extra_config = {'paths': dirs, 'size_gib': 1, 'region_mib': 16}
+        st_r0 = XTierNVMeStorage(cfg_r0)
+        st_r1 = XTierNVMeStorage(cfg_r1)
+        _check(not st_r0.disabled and not st_r1.disabled, 'tp_size=2 ranks must both open cleanly')
+        p_r0 = _FakeHostPool(4, 64, 16384)
+        p_r1 = _FakeHostPool(4, 64, 16384)
+        p_r0.kv_buffer[:2].fill_(0xA5)
+        p_r1.kv_buffer[:2].fill_(0x5A)
+        st_r0.register_mem_pool_host(p_r0)
+        st_r1.register_mem_pool_host(p_r1)
+        st_r0.on_host_pools_registered()
+        st_r1.on_host_pools_registered()
+        tp_keys = [f'{i:064x}' for i in range(101, 103)]
+        tp_idx0 = torch.arange(0, 128, dtype=torch.int64)
+        tp_idx2 = torch.arange(128, 256, dtype=torch.int64)
+        _check(all(st_r0.batch_set_v1(tp_keys, tp_idx0)) and all(st_r1.batch_set_v1(tp_keys, tp_idx0)), 'tp2 set_v1')
+        p_r0.kv_buffer[2:4].zero_()
+        p_r1.kv_buffer[2:4].zero_()
+        _check(all(st_r0.batch_get_v1(tp_keys, tp_idx2)) and all(st_r1.batch_get_v1(tp_keys, tp_idx2)), 'tp2 get_v1')
+        _check((p_r0.kv_buffer[2:4] == 0xA5).all().item() and (p_r1.kv_buffer[2:4] == 0x5A).all().item(), 'tp2 shard data cross-talk')
+        st_r0.close()
+        st_r1.close()
 
         # 2. Full v2 multi-pool test: KV (ALL_PAGES), INDEXER (ALL_PAGES), SWA (TRAILING_PAGES), C128 (BLOCK_GROUPS)
         cfg = make_config(dirs, tp_size=1)
@@ -227,7 +249,48 @@ def main():
         _check(torch.equal(c1_pool.kv_buffer[8:12], ref_c1), 'logical sidecar roundtrip mismatch')
         st_log.close()
 
-        print('PASS: tests/kvstore_check.py (TP guard, R1, ALL_PAGES, TRAILING_PAGES, BLOCK_GROUPS, LogicalHostPool, direct+bounce, clear)')
+        # 4. Lossless Byte-Shuffle + LZ4 compression: BF16-like compressible pages + random literal fallback + CLOCK relocation
+        from xtier.kvstore.native import NativeKVStore
+        comp_dirs = [str(tmp / 'comp0')]
+        region_b = 64 * 1024
+        cst = NativeKVStore(comp_dirs, region_b * 6, region_bytes=region_b, compress=True)
+        try:
+            # Realistic BF16 activations: narrow exponent distribution (high byte ~0x3e..0x40), varied mantissas
+            bf16_vals = (torch.randn(16384, dtype=torch.float32) * 0.1 + 1.0).to(torch.bfloat16).view(torch.uint8)
+            # Split into unaligned iovecs (32768 B total = 10000 + 12768 + 10000) to exercise multi-iov shuffle/unshuffle
+            in_rand = torch.randint(0, 256, (32768,), dtype=torch.uint8)
+            ok_c = cst.put_batch([
+                (0, 'comp_bf16', [(bf16_vals.data_ptr(), 10000), (bf16_vals[10000:].data_ptr(), 12768), (bf16_vals[22768:].data_ptr(), 10000)]),
+                (0, 'incomp_rnd', [(in_rand.data_ptr(), 32768)]),
+            ])
+            _check(all(ok_c), f'compress put_batch failed: {ok_c}')
+            st_info = cst.stats()
+            # 32 KiB BF16 + 32 KiB random = 64 KiB logical; compressed BF16 must save significant bytes
+            _check(st_info['bytes_written'] < 56 * 1024, f'expected BF16 compression savings, got written={st_info["bytes_written"]}')
+
+            out_bf16 = torch.zeros_like(bf16_vals)
+            out_rand = torch.zeros_like(in_rand)
+            ok_g = cst.get_batch([
+                (0, 'comp_bf16', [(out_bf16.data_ptr(), 10000), (out_bf16[10000:].data_ptr(), 12768), (out_bf16[22768:].data_ptr(), 10000)]),
+                (0, 'incomp_rnd', [(out_rand.data_ptr(), 32768)]),
+            ])
+            _check(all(ok_g), f'compress get_batch failed: {ok_g}')
+            _check(torch.equal(out_bf16, bf16_vals), 'compressed BF16 roundtrip mismatch')
+            _check(torch.equal(out_rand, in_rand), 'incompressible fallback roundtrip mismatch')
+
+            # Force ring wraparound so 'comp_bf16' (now marked hot by get_batch) undergoes CLOCK compressed relocation!
+            filler = torch.randint(0, 256, (32768,), dtype=torch.uint8)
+            for f_i in range(8):
+                cst.put_batch([(0, f'fill_{f_i:04d}', [(filler.data_ptr(), 32768)])])
+            st_after = cst.stats()
+            _check(st_after['hot_relocated'] >= 1, f'expected compressed CLOCK relocation, stats={st_after}')
+            out_reloc = torch.zeros_like(bf16_vals)
+            _check(cst.get_batch([(0, 'comp_bf16', [(out_reloc.data_ptr(), 32768)])])[0], 'relocated comp_bf16 missing')
+            _check(torch.equal(out_reloc, bf16_vals), 'relocated comp_bf16 roundtrip mismatch')
+        finally:
+            cst.close()
+
+        print('PASS: tests/kvstore_check.py (TP=2 sharding, R1, ALL_PAGES, TRAILING_PAGES, BLOCK_GROUPS, LogicalHostPool, Shuffle+LZ4+CLOCK, clear)')
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -12,7 +12,7 @@ count() {   # AVX512 instructions in $1 (instruction text only: the symbol names
   objdump -d --no-show-raw-insn "$1" | awk -F'\t' 'NF >= 2 {print $2}' | sed 's/<[^>]*>//g' | grep -cE "$pattern" || true
 }
 fail=0
-for lib in libxtier_engine.so libxtier_engine_avx2.so libxtier_mailbox.so libxtier_tables.so; do
+for lib in libxtier_engine.so libxtier_engine_avx2.so libxtier_mailbox.so libxtier_tables.so libxtier_kvstore.so; do
   if [ ! -f "$dir/$lib" ]; then echo "$lib: not built"; continue; fi
   n=$(count "$dir/$lib")
   echo "$lib: $n AVX512 instructions"

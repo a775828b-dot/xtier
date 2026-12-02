@@ -50,6 +50,10 @@ ATTRIBUTES = [   # (class, attribute, what XTier loses without it)
     ('sglang.srt.sampling.sampling_batch_info.SamplingBatchInfo', 'top_ks', 'speculative truncation: greedy requests not told apart'),
     ('sglang.srt.sampling.sampling_batch_info.SamplingBatchInfo', 'facts', 'Universal Recall greedy/non-greedy detection'),
     ('sglang.srt.sampling.sampling_batch_info.SamplingFacts', 'all_greedy', 'Universal Recall greedy/non-greedy detection'),
+    ('sglang.srt.constrained.reasoner_grammar_backend.ReasonerGrammarObject', 'reasoning_in_grammar', 'thinking-region grammar mask fast path'),
+    ('sglang.srt.constrained.reasoner_grammar_backend.ReasonerGrammarObject', 'enable_token_filter', 'thinking-region grammar mask fast path'),
+    ('sglang.srt.constrained.reasoner_grammar_backend.ReasonerGrammarObject', 'max_think_tokens', 'thinking-region grammar mask fast path'),
+    ('sglang.srt.constrained.reasoner_grammar_backend.ReasonerGrammarObject', 'think_end_ids', 'thinking-region grammar mask fast path'),
     ('sglang.srt.plugins.hook_registry.HookRegistry', '_hooks', 'the stop on a hook that did not apply (xtier/plugin.py)'),
     ('sglang.srt.plugins.hook_registry.HookRegistry', '_patched', 'the same'),
 ]

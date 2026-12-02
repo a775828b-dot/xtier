@@ -107,6 +107,7 @@ class NativeKVStore:
         relocate_pct: int = 50,
         ring_depth: int = 128,
         pin_numa: bool = True,
+        compress: bool = False,
     ):
         self._lib = load_library()
         self._handle = None
@@ -128,7 +129,7 @@ class NativeKVStore:
             bounce_bytes=bounce_bytes,
             relocate_pct=relocate_pct,
             ring_depth=ring_depth,
-            flags=1 if pin_numa else 0,
+            flags=(1 if pin_numa else 0) | (2 if compress else 0),
         )
         handle = self._lib.xtier_kv_open(c_paths, len(file_paths), C.byref(cfg))
         if not handle:

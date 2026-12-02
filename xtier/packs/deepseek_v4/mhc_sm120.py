@@ -394,37 +394,57 @@ def _autotune_prefill_cutlass_hook(original, self, num_tokens: int, *, dtype: to
     tuned = original(self, num_tokens, dtype=dtype)
     if tuned or getattr(self.config, 'model_type', None) != 'deepseek_v41':
         return tuned
+    from flashinfer.autotuner import AutoTuner
     from flashinfer.fused_moe.utils import map_to_hybrid_bucket_uncapped
     from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 
     num_tokens = map_to_hybrid_bucket_uncapped(num_tokens)
-    seen = set()
-    for layer in self.model.modules():
-        method = getattr(layer, 'quant_method', None)
-        if not isinstance(method, Fp8LinearMethod):
-            continue
-        if not (method.use_mxfp8 or method.block_fp8_as_mxfp8):
-            continue
-        if method.block_fp8_as_mxfp8 and not getattr(layer, 'block_fp8_mxfp8_ready', False):
-            continue
-        backend = method.mxfp8_dense_backend
-        if backend is None or not backend.is_flashinfer_cutlass():
-            continue
-        weight = layer.weight
-        if weight.numel() == 0:
-            continue
-        scale = layer.weight_scale_inv_swizzled
-        key = (weight.shape, weight.stride(), weight.dtype, scale.shape, scale.stride(), scale.dtype)
-        if key in seen:
-            continue
-        seen.add(key)
-        x = torch.zeros((num_tokens, weight.shape[1]), dtype=dtype, device=weight.device)
-        method.apply(layer, x)
-        del x
+    # FlashInfer 0.7.5+ _rand_scaled builds two FP32 temporaries (17.2 GB at 65536x32768);
+    # in-place uniform_ keeps the exact [-5, 5] distribution within 9.4 GB peak.
+    at_globals = AutoTuner._prepare_input_tensors.__globals__
+    orig_init = at_globals.get('autotuner_initializer_rand_scaled')
+
+    def _lowmem_rand_scaled(shapes, dt, dev):
+        if dt in (torch.float16, torch.bfloat16, torch.float32):
+            return torch.empty(shapes, dtype=dt, device=dev).uniform_(-5.0, 5.0)
+        return orig_init(shapes, dt, dev)
+
+    if orig_init is not None:
+        at_globals['autotuner_initializer_rand_scaled'] = _lowmem_rand_scaled
+    try:
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        seen = set()
+        for layer in self.model.modules():
+            method = getattr(layer, 'quant_method', None)
+            if not isinstance(method, Fp8LinearMethod):
+                continue
+            if not (method.use_mxfp8 or method.block_fp8_as_mxfp8):
+                continue
+            if method.block_fp8_as_mxfp8 and not getattr(layer, 'block_fp8_mxfp8_ready', False):
+                continue
+            backend = method.mxfp8_dense_backend
+            if backend is None or not backend.is_flashinfer_cutlass():
+                continue
+            weight = layer.weight
+            if weight.numel() == 0:
+                continue
+            scale = layer.weight_scale_inv_swizzled
+            key = (weight.shape, weight.stride(), weight.dtype, scale.shape, scale.stride(), scale.dtype)
+            if key in seen:
+                continue
+            seen.add(key)
+            x = torch.zeros((num_tokens, weight.shape[1]), dtype=dtype, device=weight.device)
+            out = method.apply(layer, x)
+            del out, x
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+    finally:
+        if orig_init is not None:
+            at_globals['autotuner_initializer_rand_scaled'] = orig_init
     if seen:
         logger.info('xtier: FlashInfer CUTLASS prefill autotune: %d MXFP8 weight layouts at M=%d', len(seen), num_tokens)
     return len(seen)
-
 
 def install(registry, hook_type):
     cap = torch.cuda.get_device_capability()

@@ -17,7 +17,7 @@ DS 的 Engram 加专家（276 GB）超过整机 377 GB 内存，不放 NVMe 就�
   演变而来：
   - 未命中的行用 O_DIRECT 读，一次查表的所有未命中合成若干轮（每轮最多 512 页），由 16 个常驻读线程并发读
     （`XTIER_ROWS_IO_THREADS`），回调线程自己也参与；
-  - 有界的直接映射行缓存（DS 两层共 4 GiB，`XTIER_ENGRAM_CACHE_GIB`；Qwen `XTIER_PLE_CACHE_GIB`，默认 4）；
+  - 有界的 4-way 组相联 W-TinyLFU 行缓存（含 1-bit Doorkeeper 过滤单次预填扫描与预取 Pin 保护；DS 两层共 4 GiB，`XTIER_ENGRAM_CACHE_GIB`；Qwen `XTIER_PLE_CACHE_GIB`，默认 4）；
   - DS 的 scale 可以启动时预读本 rank 的行（每层约 3 GB），未命中时只读行本身；
   - 本 rank 不持有的行（TP 分片）返回全零，由官方的 all-reduce 相加；行号越界或读失败直接 abort，不让生成带着错行继续；
   - `XTIER_ROWS_MODE=ram`：整文件映射并锁定（不读盘、无缓存），对照用。

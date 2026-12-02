@@ -48,6 +48,252 @@ constexpr uint32_t kDefaultRelocatePct = 50;
 constexpr uint32_t kDefaultRingDepth = 128;
 constexpr size_t kRelocChunkBytes = 16ULL * 1024 * 1024;
 constexpr uint64_t kWakeUserData = ~0ULL;
+inline size_t round_up_4k(size_t n) noexcept { return (n + kAlign - 1) & ~(kAlign - 1); }
+
+constexpr uint32_t kCompMagic = 0x5a564b58U;  // "XKVZ"
+constexpr size_t kCompHdrBytes = 12;
+constexpr size_t kCompMinBytes = 8192;
+
+inline uint32_t load_u32_le(const uint8_t* p) noexcept {
+    uint32_t v;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+inline void store_u32_le(uint8_t* p, uint32_t v) noexcept {
+    std::memcpy(p, &v, sizeof(v));
+}
+
+// 1-pass 2-byte lane transpose (even bytes -> [0, N/2), odd bytes -> [N/2, N)) directly from iovecs.
+void shuffle2_from_iovs(const xtier_kv_iov_t* iovs, uint32_t iov_count, uint8_t* shuf, size_t total) noexcept {
+    const size_t half = total >> 1;
+    const size_t pair_limit = half << 1;
+    uint8_t* lo = shuf;
+    uint8_t* hi = shuf + half;
+    size_t g = 0;
+    for (uint32_t idx = 0; idx < iov_count; ++idx) {
+        const auto* src = static_cast<const uint8_t*>(iovs[idx].base);
+        size_t len = iovs[idx].len;
+        size_t p = 0;
+        if ((g & 1) == 0 && p + 2 <= len && g + 2 <= pair_limit) {
+            const size_t pairs = std::min((len - p) >> 1, (pair_limit - g) >> 1);
+            size_t k = g >> 1;
+            for (size_t i = 0; i < pairs; ++i) {
+                lo[k + i] = src[p + 2 * i];
+                hi[k + i] = src[p + 2 * i + 1];
+            }
+            p += pairs << 1;
+            g += pairs << 1;
+        }
+        while (p < len) {
+            if (g < pair_limit) {
+                if ((g & 1) == 0) lo[g >> 1] = src[p];
+                else hi[g >> 1] = src[p];
+            } else {
+                shuf[g] = src[p];
+            }
+            ++p;
+            ++g;
+        }
+    }
+}
+
+void unshuffle2_to_iovs(const uint8_t* shuf, size_t total, const std::vector<struct iovec>& iovs) noexcept {
+    const size_t half = total >> 1;
+    const size_t pair_limit = half << 1;
+    const uint8_t* lo = shuf;
+    const uint8_t* hi = shuf + half;
+    size_t g = 0;
+    for (const auto& v : iovs) {
+        auto* dst = static_cast<uint8_t*>(v.iov_base);
+        size_t len = v.iov_len;
+        size_t p = 0;
+        if ((g & 1) == 0 && p + 2 <= len && g + 2 <= pair_limit) {
+            const size_t pairs = std::min((len - p) >> 1, (pair_limit - g) >> 1);
+            size_t k = g >> 1;
+            for (size_t i = 0; i < pairs; ++i) {
+                dst[p + 2 * i] = lo[k + i];
+                dst[p + 2 * i + 1] = hi[k + i];
+            }
+            p += pairs << 1;
+            g += pairs << 1;
+        }
+        while (p < len) {
+            if (g < pair_limit) {
+                dst[p] = ((g & 1) == 0) ? lo[g >> 1] : hi[g >> 1];
+            } else {
+                dst[p] = shuf[g];
+            }
+            ++p;
+            ++g;
+        }
+    }
+}
+
+// Bounded raw LZ4 block encoder: immediately returns 0 if output cannot fit inside max_dst (incompressible bailout).
+size_t lz4_compress_bounded(const uint8_t* src, size_t src_len, uint8_t* dst, size_t max_dst) noexcept {
+    if (src_len < 16 || max_dst < 16) return 0;
+    static thread_local uint32_t htab[4096];
+    std::memset(htab, 0, sizeof(htab));
+
+    size_t ip = 0, anchor = 0, op = 0;
+    const size_t match_limit = src_len - 5;
+    const size_t mflimit = src_len - 12;
+
+    while (ip <= mflimit) {
+        uint32_t seq = load_u32_le(src + ip);
+        uint32_t h = (seq * 2654435761U) >> 20;
+        size_t ref = htab[h];
+        htab[h] = uint32_t(ip);
+
+        if (ip > ref && (ip - ref) <= 65535 && load_u32_le(src + ref) == seq) {
+            size_t lit_len = ip - anchor;
+            size_t mlen = 4;
+            while (ip + mlen < match_limit && src[ref + mlen] == src[ip + mlen]) ++mlen;
+            size_t m_ext = mlen - 4;
+            size_t need = 1 + (lit_len >= 15 ? (lit_len - 15) / 255 + 1 : 0) + lit_len + 2 +
+                          (m_ext >= 15 ? (m_ext - 15) / 255 + 1 : 0) + 6;
+            if (op + need > max_dst) return 0;
+
+            uint8_t tok = uint8_t((std::min<size_t>(lit_len, 15) << 4) | std::min<size_t>(m_ext, 15));
+            dst[op++] = tok;
+            if (lit_len >= 15) {
+                size_t rem = lit_len - 15;
+                while (rem >= 255) { dst[op++] = 255; rem -= 255; }
+                dst[op++] = uint8_t(rem);
+            }
+            if (lit_len) {
+                std::memcpy(dst + op, src + anchor, lit_len);
+                op += lit_len;
+            }
+            uint16_t off16 = uint16_t(ip - ref);
+            dst[op++] = uint8_t(off16 & 0xFF);
+            dst[op++] = uint8_t(off16 >> 8);
+            if (m_ext >= 15) {
+                size_t rem = m_ext - 15;
+                while (rem >= 255) { dst[op++] = 255; rem -= 255; }
+                dst[op++] = uint8_t(rem);
+            }
+            ip += mlen;
+            anchor = ip;
+        } else {
+            ip += 1 + ((ip - anchor) >> 5);
+        }
+    }
+
+    size_t last_lit = src_len - anchor;
+    size_t need = 1 + (last_lit >= 15 ? (last_lit - 15) / 255 + 1 : 0) + last_lit;
+    if (op + need > max_dst) return 0;
+    dst[op++] = uint8_t(std::min<size_t>(last_lit, 15) << 4);
+    if (last_lit >= 15) {
+        size_t rem = last_lit - 15;
+        while (rem >= 255) { dst[op++] = 255; rem -= 255; }
+        dst[op++] = uint8_t(rem);
+    }
+    if (last_lit) {
+        std::memcpy(dst + op, src + anchor, last_lit);
+        op += last_lit;
+    }
+    return op;
+}
+
+bool lz4_decompress_exact(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_len) noexcept {
+    size_t sp = 0, dp = 0;
+    while (sp < src_len) {
+        uint8_t tok = src[sp++];
+        size_t lit_len = tok >> 4;
+        if (lit_len == 15) {
+            for (;;) {
+                if (sp >= src_len) return false;
+                uint8_t b = src[sp++];
+                if (b > dst_len - dp - lit_len) return false;
+                lit_len += b;
+                if (b != 255) break;
+            }
+        }
+        if (lit_len > src_len - sp || lit_len > dst_len - dp) return false;
+        if (lit_len) {
+            std::memcpy(dst + dp, src + sp, lit_len);
+            sp += lit_len;
+            dp += lit_len;
+        }
+        if (sp == src_len) return dp == dst_len;
+        if (sp + 2 > src_len) return false;
+        size_t offset = size_t(src[sp]) | (size_t(src[sp + 1]) << 8);
+        sp += 2;
+        if (offset == 0 || offset > dp) return false;
+        size_t mlen = (tok & 15U) + 4;
+        if ((tok & 15U) == 15U) {
+            for (;;) {
+                if (sp >= src_len) return false;
+                uint8_t b = src[sp++];
+                if (b > dst_len - dp - mlen) return false;
+                mlen += b;
+                if (b != 255) break;
+            }
+        }
+        if (mlen > dst_len - dp) return false;
+        if (offset >= mlen) {
+            std::memcpy(dst + dp, dst + dp - offset, mlen);
+        } else {
+            for (size_t k = 0; k < mlen; ++k) dst[dp + k] = dst[dp - offset + k];
+        }
+        dp += mlen;
+    }
+    return dp == dst_len;
+}
+
+using AlignedPtr = std::unique_ptr<uint8_t, void(*)(void*)>;
+
+AlignedPtr try_encode_item(const xtier_kv_item_t& it, size_t logical, uint32_t& out_disk_bytes) {
+    out_disk_bytes = uint32_t(logical);
+    size_t raw_aligned = round_up_4k(logical);
+    if (logical < kCompMinBytes || raw_aligned <= kAlign + kCompHdrBytes) {
+        return {nullptr, &std::free};
+    }
+    size_t max_comp_payload = raw_aligned - kAlign - kCompHdrBytes;  // must save >= 4 KiB
+    static thread_local std::vector<uint8_t> shuf_tls;
+    if (shuf_tls.size() < logical) shuf_tls.resize(logical);
+    shuffle2_from_iovs(it.iovs, it.iov_count, shuf_tls.data(), logical);
+
+    size_t alloc_cap = round_up_4k(kCompHdrBytes + max_comp_payload);
+    void* p = nullptr;
+    if (posix_memalign(&p, kAlign, alloc_cap) != 0 || !p) {
+        return {nullptr, &std::free};
+    }
+    AlignedPtr buf(static_cast<uint8_t*>(p), &std::free);
+    size_t clen = lz4_compress_bounded(shuf_tls.data(), logical, buf.get() + kCompHdrBytes, max_comp_payload);
+    if (clen == 0) {
+        return {nullptr, &std::free};
+    }
+    size_t disk_b = kCompHdrBytes + clen;
+    size_t disk_al = round_up_4k(disk_b);
+    if (disk_al >= raw_aligned) {
+        return {nullptr, &std::free};
+    }
+    store_u32_le(buf.get(), kCompMagic);
+    store_u32_le(buf.get() + 4, uint32_t(logical));
+    store_u32_le(buf.get() + 8, uint32_t(clen));
+    if (disk_al > disk_b) {
+        std::memset(buf.get() + disk_b, 0, disk_al - disk_b);
+    }
+    out_disk_bytes = uint32_t(disk_b);
+    return buf;
+}
+
+bool decode_item_to_iovs(const uint8_t* comp_buf, uint32_t disk_bytes, uint32_t raw_bytes,
+                         const std::vector<struct iovec>& user_iovs) {
+    if (disk_bytes < kCompHdrBytes) return false;
+    if (load_u32_le(comp_buf) != kCompMagic) return false;
+    uint32_t hdr_raw = load_u32_le(comp_buf + 4);
+    uint32_t hdr_comp = load_u32_le(comp_buf + 8);
+    if (hdr_raw != raw_bytes || kCompHdrBytes + size_t(hdr_comp) != size_t(disk_bytes)) return false;
+    static thread_local std::vector<uint8_t> shuf_tls;
+    if (shuf_tls.size() < raw_bytes) shuf_tls.resize(raw_bytes);
+    if (!lz4_decompress_exact(comp_buf + kCompHdrBytes, hdr_comp, shuf_tls.data(), raw_bytes)) return false;
+    unshuffle2_to_iovs(shuf_tls.data(), raw_bytes, user_iovs);
+    return true;
+}
 
 thread_local std::string g_last_error;
 
@@ -56,7 +302,6 @@ void set_errno(const char* what, const std::string& detail, int err) {
     g_last_error = std::string(what) + (detail.empty() ? "" : " (" + detail + ")") + ": " + std::strerror(err);
 }
 
-inline size_t round_up_4k(size_t n) { return (n + kAlign - 1) & ~(kAlign - 1); }
 
 struct IndexKey {
     uint64_t lo;
@@ -85,13 +330,14 @@ inline int drive_of(const xtier_kv_key_t& k, int num_drives) noexcept {
 struct IndexValue {
     uint8_t drive;
     uint16_t region;
-    uint32_t bytes;
+    uint32_t bytes;       // logical uncompressed bytes
+    uint32_t disk_bytes;  // stored bytes on disk (< bytes iff compressed)
     uint64_t offset;
     uint64_t gen;
     std::atomic<uint8_t> hot{0};
 
-    IndexValue(uint8_t d, uint16_t r, uint32_t b, uint64_t off, uint64_t g)
-        : drive(d), region(r), bytes(b), offset(off), gen(g), hot(0) {}
+    IndexValue(uint8_t d, uint16_t r, uint32_t b, uint32_t db, uint64_t off, uint64_t g)
+        : drive(d), region(r), bytes(b), disk_bytes(db), offset(off), gen(g), hot(0) {}
 };
 
 struct IndexShard {
@@ -103,6 +349,7 @@ struct RegionEntry {
     IndexKey key;
     uint64_t offset;
     uint32_t bytes;
+    uint32_t disk_bytes;
     uint64_t gen;
 };
 
@@ -196,7 +443,11 @@ struct IoOp {
     uint64_t offset{0};
     size_t logical_bytes{0};
     size_t aligned_bytes{0};
+    uint32_t raw_bytes{0};
+    uint32_t disk_bytes{0};
+    AlignedPtr comp_buf{nullptr, &std::free};
     std::vector<struct iovec> iovs;
+    std::vector<struct iovec> user_iovs;
 
     bool use_bounce{false};
     bool bounce_heap{false};
@@ -625,6 +876,7 @@ struct Drive {
 }  // namespace
 
 struct xtier_kv_store {
+    bool compress{false};
     std::vector<std::unique_ptr<Drive>> drives;
     IndexShard shards[kNumShards];
 
@@ -652,6 +904,7 @@ struct xtier_kv_store {
             IndexKey key;
             uint64_t old_offset;
             uint32_t bytes;
+            uint32_t disk_bytes;
             uint64_t old_gen;
             size_t aligned;
         };
@@ -668,15 +921,15 @@ struct xtier_kv_store {
             if (v.drive != uint8_t(d->id) || v.region != uint16_t(ev) || v.offset != e.offset || v.gen != e.gen) {
                 continue;
             }
-            size_t al = round_up_4k(e.bytes);
+            size_t al = round_up_4k(e.disk_bytes);
             bool is_hot = v.hot.load(std::memory_order_relaxed) != 0;
             if (is_hot && reloc_bytes + al <= max_reloc && d->write_pos + reloc_bytes + al <= d->region_bytes) {
-                reloc.push_back({e.key, e.offset, e.bytes, e.gen, al});
+                reloc.push_back({e.key, e.offset, e.bytes, e.disk_bytes, e.gen, al});
                 reloc_bytes += al;
             } else {
                 if (is_hot) d->hot_dropped_cap.fetch_add(1, std::memory_order_relaxed);
                 live_entries.fetch_sub(1, std::memory_order_relaxed);
-                live_bytes.fetch_sub(v.bytes, std::memory_order_relaxed);
+                live_bytes.fetch_sub(v.disk_bytes, std::memory_order_relaxed);
                 sh.map.erase(it);
             }
         }
@@ -702,7 +955,7 @@ struct xtier_kv_store {
                         it->second.region == uint16_t(ev) && it->second.offset == item.old_offset &&
                         it->second.gen == item.old_gen) {
                         live_entries.fetch_sub(1, std::memory_order_relaxed);
-                        live_bytes.fetch_sub(it->second.bytes, std::memory_order_relaxed);
+                        live_bytes.fetch_sub(it->second.disk_bytes, std::memory_order_relaxed);
                         sh.map.erase(it);
                     }
                     continue;
@@ -774,7 +1027,7 @@ struct xtier_kv_store {
                         it->second.offset = new_offsets[k];
                         it->second.gen = wr_reg.gen;
                         it->second.hot.store(0, std::memory_order_relaxed);
-                        wr_reg.entries.push_back({item.key, new_offsets[k], item.bytes, wr_reg.gen});
+                        wr_reg.entries.push_back({item.key, new_offsets[k], item.bytes, item.disk_bytes, wr_reg.gen});
                         d->hot_relocated.fetch_add(1, std::memory_order_relaxed);
                         migrated[j - idx] = true;
                     }
@@ -789,7 +1042,7 @@ struct xtier_kv_store {
                         it->second.region == uint16_t(ev) && it->second.offset == item.old_offset &&
                         it->second.gen == item.old_gen) {
                         live_entries.fetch_sub(1, std::memory_order_relaxed);
-                        live_bytes.fetch_sub(it->second.bytes, std::memory_order_relaxed);
+                        live_bytes.fetch_sub(it->second.disk_bytes, std::memory_order_relaxed);
                         sh.map.erase(it);
                     }
                 }
@@ -819,30 +1072,33 @@ struct xtier_kv_store {
         for (size_t i = 0; i < batch.ops.size(); ++i) {
             const IoOp& op = batch.ops[i];
             if (op.ok) {
+                uint32_t raw_b = op.raw_bytes ? op.raw_bytes : uint32_t(op.logical_bytes);
+                uint32_t disk_b = op.disk_bytes ? op.disk_bytes : raw_b;
                 uint64_t gen = d->regions[op.region].gen;
-                d->regions[op.region].entries.push_back({keys[i], op.offset, uint32_t(op.logical_bytes), gen});
+                d->regions[op.region].entries.push_back({keys[i], op.offset, raw_b, disk_b, gen});
                 IndexShard& sh = shards[shard_of(keys[i])];
                 {
                     std::unique_lock<std::shared_mutex> lk(sh.mu);
                     auto [it, inserted] = sh.map.try_emplace(
-                        keys[i], uint8_t(d->id), op.region, uint32_t(op.logical_bytes), op.offset, gen);
+                        keys[i], uint8_t(d->id), op.region, raw_b, disk_b, op.offset, gen);
                     if (inserted) {
                         live_entries.fetch_add(1, std::memory_order_relaxed);
-                        live_bytes.fetch_add(op.logical_bytes, std::memory_order_relaxed);
+                        live_bytes.fetch_add(disk_b, std::memory_order_relaxed);
                     } else {
-                        live_bytes.fetch_sub(it->second.bytes, std::memory_order_relaxed);
+                        live_bytes.fetch_sub(it->second.disk_bytes, std::memory_order_relaxed);
                         it->second.drive = uint8_t(d->id);
                         it->second.region = op.region;
-                        it->second.bytes = uint32_t(op.logical_bytes);
+                        it->second.bytes = raw_b;
+                        it->second.disk_bytes = disk_b;
                         it->second.offset = op.offset;
                         it->second.gen = gen;
                         it->second.hot.store(0, std::memory_order_relaxed);
-                        live_bytes.fetch_add(op.logical_bytes, std::memory_order_relaxed);
+                        live_bytes.fetch_add(disk_b, std::memory_order_relaxed);
                     }
                 }
                 if (out_ok && op.item_idx >= 0) out_ok[op.item_idx] = 1;
                 puts_ok.fetch_add(1, std::memory_order_relaxed);
-                bytes_written.fetch_add(op.logical_bytes, std::memory_order_relaxed);
+                bytes_written.fetch_add(disk_b, std::memory_order_relaxed);
             } else {
                 if (out_ok && op.item_idx >= 0) out_ok[op.item_idx] = 0;
                 puts_failed.fetch_add(1, std::memory_order_relaxed);
@@ -883,6 +1139,7 @@ XKV_API xtier_kv_store_t* xtier_kv_open(const char* const* paths, int num_drives
     if (c.ring_depth == 0) c.ring_depth = kDefaultRingDepth;
 
     auto store = std::make_unique<xtier_kv_store>();
+    store->compress = (c.flags & 2U) != 0;
     store->drives.reserve(size_t(num_drives));
 
     for (int i = 0; i < num_drives; ++i) {
@@ -1070,6 +1327,23 @@ XKV_API int xtier_kv_put(xtier_kv_store_t* store, const xtier_kv_item_t* items, 
         per_drive[size_t(drv)].push_back(i);
     }
 
+    struct PreEncoded {
+        AlignedPtr buf{nullptr, &std::free};
+        uint32_t disk_bytes{0};
+    };
+    std::vector<PreEncoded> pre_enc;
+    if (store->compress) {
+        pre_enc.resize(size_t(count));
+        for (size_t d = 0; d < nd; ++d) {
+            for (int idx : per_drive[d]) {
+                const auto& it = items[idx];
+                size_t logical = 0;
+                for (uint32_t j = 0; j < it.iov_count; ++j) logical += it.iovs[j].len;
+                pre_enc[size_t(idx)].buf = try_encode_item(it, logical, pre_enc[size_t(idx)].disk_bytes);
+            }
+        }
+    }
+
     std::vector<std::unique_lock<std::mutex>> drive_locks;
     std::vector<size_t> active_drives;
     for (size_t d = 0; d < nd; ++d) {
@@ -1105,8 +1379,10 @@ XKV_API int xtier_kv_put(xtier_kv_store_t* store, const xtier_kv_item_t* items, 
 
             size_t logical = 0;
             for (uint32_t j = 0; j < it.iov_count; ++j) logical += it.iovs[j].len;
-            size_t aligned = round_up_4k(logical);
-            if (logical == 0 || aligned > d->region_bytes) {
+            bool is_comp = store->compress && pre_enc[size_t(item_idx)].buf != nullptr;
+            size_t disk_b = is_comp ? size_t(pre_enc[size_t(item_idx)].disk_bytes) : logical;
+            size_t aligned = round_up_4k(disk_b);
+            if (logical == 0 || logical > UINT32_MAX || aligned > d->region_bytes) {
                 if (out_ok) out_ok[item_idx] = 0;
                 store->puts_failed.fetch_add(1, std::memory_order_relaxed);
                 continue;
@@ -1132,11 +1408,20 @@ XKV_API int xtier_kv_put(xtier_kv_store_t* store, const xtier_kv_item_t* items, 
             op.region = uint16_t(d->write_region);
             op.item_idx = item_idx;
             op.offset = off;
-            op.logical_bytes = logical;
-            op.aligned_bytes = aligned;
-            op.iovs.reserve(it.iov_count);
-            for (uint32_t j = 0; j < it.iov_count; ++j) {
-                if (it.iovs[j].len > 0) op.iovs.push_back({it.iovs[j].base, it.iovs[j].len});
+            op.raw_bytes = uint32_t(logical);
+            op.disk_bytes = uint32_t(disk_b);
+            if (is_comp) {
+                op.comp_buf = std::move(pre_enc[size_t(item_idx)].buf);
+                op.logical_bytes = aligned;
+                op.aligned_bytes = aligned;
+                op.iovs.push_back({op.comp_buf.get(), aligned});
+            } else {
+                op.logical_bytes = logical;
+                op.aligned_bytes = aligned;
+                op.iovs.reserve(it.iov_count);
+                for (uint32_t j = 0; j < it.iov_count; ++j) {
+                    if (it.iovs[j].len > 0) op.iovs.push_back({it.iovs[j].base, it.iovs[j].len});
+                }
             }
             batch.ops.push_back(std::move(op));
             bkeys.push_back(k);
@@ -1157,30 +1442,33 @@ XKV_API int xtier_kv_put(xtier_kv_store_t* store, const xtier_kv_item_t* items, 
         for (size_t i = 0; i < batch.ops.size(); ++i) {
             const IoOp& op = batch.ops[i];
             if (op.ok) {
+                uint32_t raw_b = op.raw_bytes ? op.raw_bytes : uint32_t(op.logical_bytes);
+                uint32_t disk_b = op.disk_bytes ? op.disk_bytes : raw_b;
                 uint64_t gen = d->regions[op.region].gen;
-                d->regions[op.region].entries.push_back({bkeys[i], op.offset, uint32_t(op.logical_bytes), gen});
+                d->regions[op.region].entries.push_back({bkeys[i], op.offset, raw_b, disk_b, gen});
                 IndexShard& sh = store->shards[shard_of(bkeys[i])];
                 {
                     std::unique_lock<std::shared_mutex> lk(sh.mu);
                     auto [it, inserted] = sh.map.try_emplace(
-                        bkeys[i], uint8_t(d->id), op.region, uint32_t(op.logical_bytes), op.offset, gen);
+                        bkeys[i], uint8_t(d->id), op.region, raw_b, disk_b, op.offset, gen);
                     if (inserted) {
                         store->live_entries.fetch_add(1, std::memory_order_relaxed);
-                        store->live_bytes.fetch_add(op.logical_bytes, std::memory_order_relaxed);
+                        store->live_bytes.fetch_add(disk_b, std::memory_order_relaxed);
                     } else {
-                        store->live_bytes.fetch_sub(it->second.bytes, std::memory_order_relaxed);
+                        store->live_bytes.fetch_sub(it->second.disk_bytes, std::memory_order_relaxed);
                         it->second.drive = uint8_t(d->id);
                         it->second.region = op.region;
-                        it->second.bytes = uint32_t(op.logical_bytes);
+                        it->second.bytes = raw_b;
+                        it->second.disk_bytes = disk_b;
                         it->second.offset = op.offset;
                         it->second.gen = gen;
                         it->second.hot.store(0, std::memory_order_relaxed);
-                        store->live_bytes.fetch_add(op.logical_bytes, std::memory_order_relaxed);
+                        store->live_bytes.fetch_add(disk_b, std::memory_order_relaxed);
                     }
                 }
                 if (out_ok && op.item_idx >= 0) out_ok[op.item_idx] = 1;
                 store->puts_ok.fetch_add(1, std::memory_order_relaxed);
-                store->bytes_written.fetch_add(op.logical_bytes, std::memory_order_relaxed);
+                store->bytes_written.fetch_add(disk_b, std::memory_order_relaxed);
             } else {
                 if (out_ok && op.item_idx >= 0) out_ok[op.item_idx] = 0;
                 store->puts_failed.fetch_add(1, std::memory_order_relaxed);
@@ -1220,6 +1508,7 @@ XKV_API int xtier_kv_get(xtier_kv_store_t* store, const xtier_kv_item_t* items, 
         uint16_t reg = 0;
         uint64_t off = 0;
         uint32_t bytes = 0;
+        uint32_t disk_bytes = 0;
 
         {
             std::shared_lock<std::shared_mutex> lk(sh.mu);
@@ -1230,6 +1519,7 @@ XKV_API int xtier_kv_get(xtier_kv_store_t* store, const xtier_kv_item_t* items, 
                 reg = v.region;
                 off = v.offset;
                 bytes = v.bytes;
+                disk_bytes = v.disk_bytes;
                 v.hot.store(1, std::memory_order_relaxed);
                 store->drives[drv]->regions[reg].in_flight_reads.fetch_add(1, std::memory_order_acq_rel);
                 found = true;
@@ -1247,11 +1537,31 @@ XKV_API int xtier_kv_get(xtier_kv_store_t* store, const xtier_kv_item_t* items, 
         op.region = reg;
         op.item_idx = i;
         op.offset = off;
-        op.logical_bytes = bytes;
-        op.aligned_bytes = round_up_4k(bytes);
-        op.iovs.reserve(it.iov_count);
-        for (uint32_t j = 0; j < it.iov_count; ++j) {
-            if (it.iovs[j].len > 0) op.iovs.push_back({it.iovs[j].base, it.iovs[j].len});
+        op.raw_bytes = bytes;
+        op.disk_bytes = disk_bytes;
+        if (disk_bytes < bytes) {
+            size_t al = round_up_4k(disk_bytes);
+            void* p = nullptr;
+            if (posix_memalign(&p, kAlign, al) != 0 || !p) {
+                store->drives[drv]->release_region_read(reg);
+                store->gets_failed.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            op.comp_buf = AlignedPtr(static_cast<uint8_t*>(p), &std::free);
+            op.logical_bytes = al;
+            op.aligned_bytes = al;
+            op.iovs.push_back({op.comp_buf.get(), al});
+            op.user_iovs.reserve(it.iov_count);
+            for (uint32_t j = 0; j < it.iov_count; ++j) {
+                if (it.iovs[j].len > 0) op.user_iovs.push_back({it.iovs[j].base, it.iovs[j].len});
+            }
+        } else {
+            op.logical_bytes = bytes;
+            op.aligned_bytes = round_up_4k(bytes);
+            op.iovs.reserve(it.iov_count);
+            for (uint32_t j = 0; j < it.iov_count; ++j) {
+                if (it.iovs[j].len > 0) op.iovs.push_back({it.iovs[j].base, it.iovs[j].len});
+            }
         }
         batches[drv].ops.push_back(std::move(op));
     }
@@ -1271,12 +1581,17 @@ XKV_API int xtier_kv_get(xtier_kv_store_t* store, const xtier_kv_item_t* items, 
         auto& batch = batches[d];
         if (batch.ops.empty()) continue;
         batch.wait();
-        for (const auto& op : batch.ops) {
-            if (op.ok) {
+        for (auto& op : batch.ops) {
+            bool ok = op.ok;
+            if (ok && op.comp_buf) {
+                ok = decode_item_to_iovs(op.comp_buf.get(), op.disk_bytes, op.raw_bytes, op.user_iovs);
+            }
+            if (ok) {
                 if (out_ok && op.item_idx >= 0) out_ok[op.item_idx] = 1;
                 total_ok++;
                 store->gets_hit.fetch_add(1, std::memory_order_relaxed);
-                store->bytes_read.fetch_add(op.logical_bytes, std::memory_order_relaxed);
+                store->bytes_read.fetch_add(op.disk_bytes ? op.disk_bytes : op.logical_bytes,
+                                            std::memory_order_relaxed);
             } else {
                 if (out_ok && op.item_idx >= 0) out_ok[op.item_idx] = 0;
                 store->gets_failed.fetch_add(1, std::memory_order_relaxed);

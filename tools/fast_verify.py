@@ -45,10 +45,10 @@ sys.path.insert(0, str(ROOT))
 
 FATAL_LOG_RE = re.compile(r'Traceback|OutOfMemoryError|CUDA out of memory|FATAL|Scheduler hit|does not know')
 
-# Tier 3 full release checklist covers the latest 3 flagship models; older/other models validate
-# through the Tier 2 fast channel (`--models fast-track`).
-TIER3_MODELS = ('inkling2', 'hy4flash', 'ds41')
-FAST_TRACK_MODELS = ('qwen38', 'glm53')
+# Tier 3 full release checklist covers user-designated flagship models (always confirm the model
+# list with the user before running Tier 3); remaining models use Tier 2 (`--models fast-track`).
+TIER3_MODELS = ('ds41', 'glm53', 'inkling2')
+FAST_TRACK_MODELS = ('hy4flash', 'qwen38')
 
 # Model metadata for Tier 2 compact live probes (mapped by xtier/console model id).
 MODEL_META = {
@@ -168,9 +168,12 @@ def select_tier1_tests(scopes):
     if 'kvstore' in sc:
         add('kvstore_check', [py, 'tests/kvstore_check.py'])
         add('kvstore_bridge_check', [py, 'tests/kvstore_bridge_check.py'])
+        add('kv_isolation_check', [py, 'tests/kv_isolation_check.py'])
     if 'core' in sc:
         add('fp8_weights_check', [py, 'tests/fp8_weights_check.py'])
         add('elastic_check', [py, 'tests/elastic_check.py'])
+        add('rows_tinylfu_check', [py, 'tests/rows_tinylfu_check.py'])
+        add('graph_poison_check', [py, 'tests/graph_poison_check.py'])
         add('tables_check', [py, 'tests/tables_check.py'])
         add('prefill_cpu_share_check', [py, 'tests/prefill_cpu_share_check.py'])
         add('pin_budget_check', [py, 'tests/pin_budget_check.py'])
@@ -197,6 +200,7 @@ def select_tier1_tests(scopes):
         add('recall_universal_check', [py, 'tests/recall_universal_check.py'])
     if 'speculative' in sc:
         add('spec_truncate_check', [py, 'tests/spec_truncate_check.py'])
+        add('spec_online_grammar_check', [py, 'tests/spec_online_grammar_check.py'])
     if 'ds41' in sc:
         add('ds_sparse_mla_check', [py, 'tests/ds_sparse_mla_check.py'])
         add('ds_mhc_inplace_check', [py, 'tests/ds_mhc_inplace_check.py'])

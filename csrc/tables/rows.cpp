@@ -6,7 +6,7 @@
 // Qwen3.8 PLE n-gram table: 160 FP8 bytes, no scales), one table split over segments (checkpoint tensors) in one or
 // more files. Misses are deduplicated by 4 KiB page, sorted in ascending LBA order, and read with O_DIRECT by a pool
 // of reader threads (XTIER_ROWS_IO_THREADS, default 32) in rounds of up to kBatchPages 4 KiB pages; a bounded
-// direct-mapped cache keeps recent rows; the scales of the owned rows can be preloaded. XTIER_ROWS_MODE=ram maps and
+// 4-way set-associative TinyLFU cache keeps hot rows across cold prefill scans; the scales of the owned rows can be preloaded. XTIER_ROWS_MODE=ram maps and
 // locks the files instead (no cache, no reads). A lookup returns zero bytes for ids outside the owned range [lo, hi)
 // (TP shards: the all-reduce adds them up) and aborts the process on ids outside the table or on failed reads: a
 // generation never continues with wrong rows.
@@ -36,6 +36,9 @@ static constexpr size_t kPage = 4096;
 static constexpr size_t kLegacyBatchPages = 512;
 static constexpr size_t kBatchPages = 16384;   // 64 MiB staging per store: avoids ~500 barriers on 49K-token chunks
 static constexpr size_t kBounce = 8u << 20;    // read size of the scale preload
+static constexpr uint64_t kWays = 4;
+static constexpr uint64_t kPinned = 1ull << 63;
+static constexpr uint64_t kClockMask = ~kPinned;
 
 struct Segment {
   int file;                               // index into Store::fds
@@ -57,9 +60,12 @@ struct Store {
   uint8_t *scale_data = nullptr;          // preloaded scales of rows [scale_row_lo, scale_row_hi)
   size_t scale_allocation = 0;
   uint64_t scale_row_lo = 0, scale_row_hi = 0;
-  uint64_t slots = 0;
+  uint64_t slots = 0, sets = 0, ways = 0, clock = 0;
   uint8_t *cache = nullptr;               // slots x entry bytes: the row, then its scales
   uint64_t *keys = nullptr;               // id + 1 of the row in each slot, 0 = empty
+  uint64_t *stamps = nullptr;             // recency tick (+ kPinned on prefetch until consumed)
+  uint8_t *cms = nullptr;                 // 4-stripe u8 Count-Min Sketch for TinyLFU admission
+  size_t cms_bytes = 0, cms_samples = 0, dk_samples = 0;
   std::mutex batch_lock;                  // one lookup at a time owns the read buffers and the cache
   std::atomic<uint64_t> hits{0}, misses{0}, reads{0}, batches{0}, peak_pages{0}, scale_loaded{0};
   std::atomic<uint64_t> lookup_ns{0}, lookups{0}, lookup_max_ns{0};
@@ -203,6 +209,135 @@ static void copy_pages(const Store *s, uint32_t page, uint64_t offset, uint8_t *
   }
 }
 
+static inline uint64_t mix64(uint64_t x) {
+  x ^= x >> 30;
+  x *= 0xbf58476d1ce4e5b9ull;
+  x ^= x >> 27;
+  x *= 0x94d049bb133111ebull;
+  return x ^ (x >> 31);
+}
+
+// W-TinyLFU frequency sketch: first half of s->cms is a 4-stripe u8 Count-Min Sketch;
+// second half is a 4-hash 1-bit Doorkeeper Bloom filter so 1-hit prefill scans never pollute or age hot counts.
+static inline void cms_observe(Store *s, uint64_t h) {
+  if (!s->cms) return;
+  const size_t half = s->cms_bytes >> 1;
+  auto *dk = reinterpret_cast<uint64_t *>(s->cms + half);
+  const size_t dk_bits = half * 8, dk_mask = dk_bits - 1;
+  const uint64_t dh = mix64(h ^ 0x9e3779b97f4a7c15ull);
+  bool seen_all = true;
+  for (int i = 0; i < 4; ++i) {
+    const size_t bit = size_t(dh >> (i * 16)) & dk_mask;
+    const uint64_t m = 1ull << (bit & 63);
+    if (!(dk[bit >> 6] & m)) {
+      dk[bit >> 6] |= m;
+      seen_all = false;
+    }
+  }
+  if (!seen_all) {
+    if (++s->dk_samples >= half * 2) {
+      std::memset(dk, 0, half);
+      s->dk_samples = 0;
+    }
+    return;
+  }
+  if (++s->cms_samples >= half * 2) {
+    auto *w = reinterpret_cast<uint64_t *>(s->cms);
+    const size_t nw = half / sizeof(uint64_t);
+    for (size_t i = 0; i < nw; ++i) w[i] = (w[i] >> 1) & 0x7f7f7f7f7f7f7f7full;
+    std::memset(dk, 0, half);
+    s->cms_samples = 0;
+    s->dk_samples = 0;
+  }
+  const size_t q = half >> 2, mask = q - 1;
+  for (int i = 0; i < 4; ++i) {
+    uint8_t &c = s->cms[i * q + (size_t(h >> (i * 16)) & mask)];
+    if (c < 254) ++c;
+  }
+}
+
+static inline uint16_t cms_estimate(const Store *s, uint64_t h) {
+  if (!s->cms) return 1;
+  const size_t half = s->cms_bytes >> 1;
+  const auto *dk = reinterpret_cast<const uint64_t *>(s->cms + half);
+  const size_t dk_mask = half * 8 - 1;
+  const uint64_t dh = mix64(h ^ 0x9e3779b97f4a7c15ull);
+  uint16_t bonus = 1;
+  for (int i = 0; i < 4; ++i) {
+    const size_t bit = size_t(dh >> (i * 16)) & dk_mask;
+    if (!(dk[bit >> 6] & (1ull << (bit & 63)))) { bonus = 0; break; }
+  }
+  const size_t q = half >> 2, mask = q - 1;
+  uint8_t m = 255;
+  for (int i = 0; i < 4; ++i) {
+    const uint8_t c = s->cms[i * q + (size_t(h >> (i * 16)) & mask)];
+    if (c < m) m = c;
+  }
+  return uint16_t(m) + bonus;
+}
+
+static inline bool slot_pinned(const Store *s, uint64_t stamp) {
+  return (stamp & kPinned) && ((s->clock - (stamp & kClockMask)) < s->slots);
+}
+
+static inline bool cache_hit(Store *s, uint64_t id, uint8_t *row, uint8_t *scales) {
+  if (!s->slots) return false;
+  const uint64_t h = mix64(id);
+  cms_observe(s, h);
+  const uint64_t base = (h % s->sets) * s->ways, key = id + 1;
+  for (uint64_t w = 0; w < s->ways; ++w) {
+    const uint64_t slot = base + w;
+    if (s->keys[slot] == key) {
+      std::memcpy(row, s->cache + slot * s->entry, s->row_bytes);
+      if (s->scale_bytes) std::memcpy(scales, s->cache + slot * s->entry + s->row_bytes, s->scale_bytes);
+      s->stamps[slot] = (++s->clock) & kClockMask;
+      return true;
+    }
+  }
+  return false;
+}
+
+static inline void cache_insert(Store *s, uint64_t id, const uint8_t *row, const uint8_t *scales) {
+  if (!s->slots) return;
+  const uint64_t h = mix64(id), base = (h % s->sets) * s->ways, key = id + 1;
+  for (uint64_t w = 0; w < s->ways; ++w) {
+    const uint64_t slot = base + w;
+    if (s->keys[slot] == key) {
+      s->stamps[slot] = (++s->clock) & kClockMask;
+      return;
+    }
+  }
+  for (uint64_t w = 0; w < s->ways; ++w) {
+    const uint64_t slot = base + w;
+    if (s->keys[slot] == 0) {
+      std::memcpy(s->cache + slot * s->entry, row, s->row_bytes);
+      if (s->scale_bytes) std::memcpy(s->cache + slot * s->entry + s->row_bytes, scales, s->scale_bytes);
+      s->keys[slot] = key;
+      s->stamps[slot] = (++s->clock) & kClockMask;
+      return;
+    }
+  }
+  uint64_t victim = base, best_age = UINT64_MAX;
+  bool found_unpinned = false;
+  for (uint64_t w = 0; w < s->ways; ++w) {
+    const uint64_t slot = base + w, st = s->stamps[slot], ts = st & kClockMask;
+    const bool pinned = slot_pinned(s, st);
+    if (found_unpinned && pinned) continue;
+    if ((!found_unpinned && !pinned) || ts < best_age) {
+      victim = slot;
+      best_age = ts;
+      if (!pinned) found_unpinned = true;
+    }
+  }
+  if (!found_unpinned) return;
+  const uint16_t nf = cms_estimate(s, h), vf = cms_estimate(s, mix64(s->keys[victim] - 1));
+  if (nf < vf || (vf >= 2 && nf == vf)) return;
+  std::memcpy(s->cache + victim * s->entry, row, s->row_bytes);
+  if (s->scale_bytes) std::memcpy(s->cache + victim * s->entry + s->row_bytes, scales, s->scale_bytes);
+  s->keys[victim] = key;
+  s->stamps[victim] = (++s->clock) & kClockMask;
+}
+
 struct LegacyMiss { uint64_t index, id, weight_offset, scale_offset; uint32_t weight_page, scale_page; };
 
 static void lookup_direct_legacy(Work *work) {
@@ -242,12 +377,7 @@ static void lookup_direct_legacy(Work *work) {
         if (s->scale_data) std::memcpy(scales, s->scale_data + (m.id - s->scale_row_lo) * SB, SB);
         else copy_pages(s, m.scale_page, m.scale_offset, scales, SB);
       }
-      if (s->slots) {
-        const uint64_t slot = m.id % s->slots;
-        std::memcpy(s->cache + slot * s->entry, row, W);
-        if (SB) std::memcpy(s->cache + slot * s->entry + W, scales, SB);
-        s->keys[slot] = m.id + 1;
-      }
+      cache_insert(s, m.id, row, scales);
     }
     pages = miss_count = 0;
   };
@@ -260,14 +390,9 @@ static void lookup_direct_legacy(Work *work) {
       if (SB) std::memset(work->scales + i * SB, 0, SB);
       continue;
     }
-    if (s->slots) {
-      const uint64_t slot = uint64_t(id) % s->slots;
-      if (s->keys[slot] == uint64_t(id) + 1) {
-        std::memcpy(row, s->cache + slot * s->entry, W);
-        if (SB) std::memcpy(work->scales + i * SB, s->cache + slot * s->entry + W, SB);
-        s->hits.fetch_add(1, std::memory_order_relaxed);
-        continue;
-      }
+    if (cache_hit(s, uint64_t(id), row, SB ? work->scales + i * SB : nullptr)) {
+      s->hits.fetch_add(1, std::memory_order_relaxed);
+      continue;
     }
     if (pages + need > kLegacyBatchPages || miss_count == kLegacyBatchPages) flush();
     const Segment &g = segment_of(s, uint64_t(id));
@@ -319,6 +444,15 @@ struct SeenTable {
     } else if (++gen == 0) {
       std::fill(gens.begin(), gens.end(), 0);
       gen = 1;
+    }
+  }
+
+  bool contains(uint64_t key) const {
+    if (keys.empty()) return false;
+    const size_t mask = keys.size() - 1;
+    for (size_t h = (key * 11400714819323198485ull) & mask;; h = (h + 1) & mask) {
+      if (gens[h] != gen) return false;
+      if (keys[h] == key) return true;
     }
   }
 
@@ -436,14 +570,9 @@ static void lookup_direct(Work *work) {
       if (SB) std::memset(work->scales + i * SB, 0, SB);
       continue;
     }
-    if (s->slots) {
-      const uint64_t slot = uint64_t(id) % s->slots;
-      if (s->keys[slot] == uint64_t(id) + 1) {
-        std::memcpy(row, s->cache + slot * s->entry, W);
-        if (SB) std::memcpy(work->scales + i * SB, s->cache + slot * s->entry + W, SB);
-        ++hits_local;
-        continue;
-      }
+    if (cache_hit(s, uint64_t(id), row, SB ? work->scales + i * SB : nullptr)) {
+      ++hits_local;
+      continue;
     }
     uint64_t first_idx = 0;
     if (seen.find_or_insert(uint64_t(id) + 1, i, &first_idx)) {
@@ -479,13 +608,8 @@ static void lookup_direct(Work *work) {
   }
 
   if (s->slots) {
-    for (const MissItem &m : miss_list) {
-      const uint64_t slot = m.id % s->slots;
-      const uint8_t *row = work->weights + m.out_idx * W;
-      std::memcpy(s->cache + slot * s->entry, row, W);
-      if (SB) std::memcpy(s->cache + slot * s->entry + W, work->scales + m.out_idx * SB, SB);
-      s->keys[slot] = m.id + 1;
-    }
+    for (const MissItem &m : miss_list)
+      cache_insert(s, m.id, work->weights + m.out_idx * W, SB ? work->scales + m.out_idx * SB : nullptr);
   }
 }
 
@@ -516,6 +640,8 @@ static void destroy(Store *s) {
   }
   if (s->cache) munmap(s->cache, s->slots * s->entry);
   if (s->keys) munmap(s->keys, s->slots * sizeof(uint64_t));
+  if (s->stamps) munmap(s->stamps, s->slots * sizeof(uint64_t));
+  if (s->cms) munmap(s->cms, s->cms_bytes);
   if (s->scale_data) munmap(s->scale_data, s->scale_allocation);
   std::free(s->pages);
   delete s;
@@ -584,15 +710,32 @@ XTIER_API Store *xtier_rows_open(uint64_t nseg, const char *const *paths, const 
     return s;
   }
   if (posix_memalign(reinterpret_cast<void **>(&s->pages), kPage, kBatchPages * kPage)) return give_up(s, ENOMEM);
-  s->slots = cache_bytes / (s->entry + sizeof(uint64_t));
+  const uint64_t per_slot = s->entry + 2 * sizeof(uint64_t);
+  if (cache_bytes >= per_slot) {
+    size_t hist = 4096;
+    const uint64_t target_hist = std::min<uint64_t>(4u << 20, cache_bytes / 32);
+    while (hist < target_hist) hist <<= 1;
+    const uint64_t rem = cache_bytes > hist + per_slot ? cache_bytes - hist : cache_bytes;
+    const uint64_t raw_slots = rem / per_slot;
+    s->ways = raw_slots >= kWays ? kWays : 1;
+    s->sets = raw_slots / s->ways;
+    s->slots = s->sets * s->ways;
+    if (s->slots) s->cms_bytes = hist;
+  }
   if (s->slots) {
     void *cache = mmap(nullptr, s->slots * s->entry, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     void *keys = mmap(nullptr, s->slots * sizeof(uint64_t), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *stamps = mmap(nullptr, s->slots * sizeof(uint64_t), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *cms = mmap(nullptr, s->cms_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     s->cache = cache == MAP_FAILED ? nullptr : static_cast<uint8_t *>(cache);
     s->keys = keys == MAP_FAILED ? nullptr : static_cast<uint64_t *>(keys);
-    if (!s->cache || !s->keys) return give_up(s, ENOMEM);
+    s->stamps = stamps == MAP_FAILED ? nullptr : static_cast<uint64_t *>(stamps);
+    s->cms = cms == MAP_FAILED ? nullptr : static_cast<uint8_t *>(cms);
+    if (!s->cache || !s->keys || !s->stamps || !s->cms) return give_up(s, ENOMEM);
     interleave(s->cache, s->slots * s->entry);
     interleave(s->keys, s->slots * sizeof(uint64_t));
+    interleave(s->stamps, s->slots * sizeof(uint64_t));
+    interleave(s->cms, s->cms_bytes);
   }
   return s;
 }
@@ -623,29 +766,57 @@ XTIER_API void xtier_rows_prefetch(Store *s, const int64_t *ids, uint64_t count)
   seen_slots.reset(count);
   fill_slots.clear();
   pieces.clear();
+  static thread_local SeenTable seen_ids;
+  seen_ids.reset(count);
   for (uint64_t rev = count; rev > 0; --rev) {
     const int64_t id = ids[rev - 1];
     if (id < 0 || uint64_t(id) >= s->rows) continue;
-    if (uint64_t(id) < s->row_lo || uint64_t(id) >= s->row_hi) continue;
-    const uint64_t slot = uint64_t(id) % s->slots;
-    if (seen_slots.find_or_insert(slot + 1, uint64_t(id), nullptr)) continue;
-    if (s->keys[slot] == uint64_t(id) + 1) continue;
-    const Segment &g = segment_of(s, uint64_t(id));
+    const uint64_t uid = uint64_t(id);
+    if (uid < s->row_lo || uid >= s->row_hi) continue;
+    const uint64_t h = mix64(uid), base = (h % s->sets) * s->ways, key = uid + 1;
+    cms_observe(s, h);
+    if (seen_ids.find_or_insert(key, 1, nullptr)) continue;
+    bool present = false;
+    for (uint64_t w = 0; w < s->ways; ++w) {
+      if (s->keys[base + w] == key) {
+        s->stamps[base + w] = ((++s->clock) & kClockMask) | kPinned;
+        seen_slots.find_or_insert(base + w + 1, uid, nullptr);
+        present = true;
+        break;
+      }
+    }
+    if (present) continue;
+    uint64_t slot = UINT64_MAX, best_age = UINT64_MAX;
+    for (uint64_t w = 0; w < s->ways; ++w) {
+      const uint64_t cand = base + w;
+      if (seen_slots.contains(cand + 1)) continue;
+      if (s->keys[cand] == 0) { slot = cand; break; }
+      const uint64_t st = s->stamps[cand];
+      if (!slot_pinned(s, st) && (st & kClockMask) < best_age &&
+          cms_estimate(s, h) >= cms_estimate(s, mix64(s->keys[cand] - 1))) {
+        slot = cand;
+        best_age = st & kClockMask;
+      }
+    }
+    if (slot == UINT64_MAX) continue;
+    seen_slots.find_or_insert(slot + 1, uid, nullptr);
+    const Segment &g = segment_of(s, uid);
     if (g.file >= 4096) continue;
-    const uint64_t r = uint64_t(id) - g.first;
+    const uint64_t r = uid - g.first;
     s->keys[slot] = 0;   // invalidate until read completes
     uint8_t *dst = s->cache + slot * s->entry;
     emit_pieces_into(pieces, g.file, g.weight_offset + r * W, W, dst);
     if (SB) {
-      if (s->scale_data) std::memcpy(dst + W, s->scale_data + (uint64_t(id) - s->scale_row_lo) * SB, SB);
+      if (s->scale_data) std::memcpy(dst + W, s->scale_data + (uid - s->scale_row_lo) * SB, SB);
       else emit_pieces_into(pieces, g.file, g.scale_offset + r * SB, SB, dst + W);
     }
-    fill_slots.emplace_back(slot, uint64_t(id));
+    fill_slots.emplace_back(slot, uid);
   }
   if (fill_slots.empty()) return;
   read_sorted_pieces(s, pieces);
   for (const auto &kv : fill_slots) {
     s->keys[kv.first] = kv.second + 1;
+    s->stamps[kv.first] = ((++s->clock) & kClockMask) | kPinned;
   }
 }
 
@@ -709,7 +880,7 @@ XTIER_API void xtier_rows_range(Store *s, uint64_t lo, uint64_t hi) {
 
 XTIER_API void xtier_rows_stats(Store *s, uint64_t *out) {
   out[0] = s->hits.load(); out[1] = s->misses.load(); out[2] = s->reads.load();
-  out[3] = s->slots * (s->entry + sizeof(uint64_t));
+  out[3] = s->slots * (s->entry + 2 * sizeof(uint64_t)) + s->cms_bytes;
 }
 
 XTIER_API void xtier_rows_io_stats(Store *s, uint64_t *out) {

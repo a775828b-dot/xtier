@@ -64,9 +64,9 @@ export CUDA_HOME=<venv>/lib/python3.12/site-packages/nvidia/cu13 PATH=$CUDA_HOME
 
 CPU 引擎改了的话，再用线程检查（TSan）和内存检查（ASan、UBSan）构建引擎跑一遍并发驱动程序，0 报告：`tests/engine_san.sh thread|address DIR`（DIR 在支持 O_DIRECT 的盘上）。
 
-## 3. 整模型回归（Tier 3：最新 3 个主力模型）
+## 3. 整模型回归（Tier 3：指定主力模型）
 
-Tier 3 全量回归固定覆盖**最新 3 个支持模型**（当前清单：**`inkling2`（Inkling-2-Small）**、**`hy4flash`（Hunyuan-4-Flash）**、**`ds41`（DeepSeek-V4.1-Flash）**）；每新增一个新主力模型时滚动替换最旧项。其余模型（如 `glm53` 等）发版前统一走 Tier 2 快速通道（`python tools/fast_verify.py --tier 2 --models fast-track`），不再逐项跑满全量清单。
+Tier 3 全量回归覆盖**指定的主力模型**（不再按最新模型自动滚动替换；当前指定清单：**`ds41`（DeepSeek-V4.1-Flash-1017）**、**`glm53`（GLM-5.3-Flash）**、**`inkling2`（Inkling-2）**），**发大版本或升级 SGLang 执行 Tier 3 前须先确认本次主力模型清单**。其余模型（如 `hy4flash`、`qwen38` 等）发版前统一走 Tier 2 快速通道（`python tools/fast_verify.py --tier 2 --models fast-track`），不再逐项跑满全量清单。
 
 以下 3 个主力模型都用启动台默认配置，每项都要通过：
 
