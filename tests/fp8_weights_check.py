@@ -1,4 +1,4 @@
-"""FP8 weight storage (xtier/packs/glm5_next/fp8_weights.py) on GLM-5.3's BF16 linear shapes with random weights:
+"""FP8 weight storage (xtier/packs/_fp8_weights.py) on GLM-5.3's BF16 linear shapes with random weights:
 the W8A16 decode kernel (M <= 16) against an FP64 product of the dequantized weight, bitwise repeatable and the same
 inside a CUDA graph; the W8A8 prefill and the dequant fallback against the same reference.
 
@@ -10,7 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import torch  # noqa: E402
 
-from xtier.packs.glm5_next import fp8_weights as f  # noqa: E402
+from xtier.packs import _fp8_weights as f  # noqa: E402
 
 SHAPES = [(4096, 8192), (16384, 1536), (4096, 16384), (4096, 1536), (4096, 12288), (4096, 4096), (4096, 2048),
           (24576, 4096)]

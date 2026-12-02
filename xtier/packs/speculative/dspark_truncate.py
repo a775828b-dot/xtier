@@ -89,10 +89,15 @@ def _begin_static_step(result, self, bs, *args, **kwargs):
     return result
 
 
-def _accept(original, *args, **kwargs):
+def cutoff_layout(batch_size: int):
+    """Ragged cutoff layout for the current static-verify step, or None when untruncated."""
     caps = _state.get('caps')
-    if caps is not None and kwargs.get('cutoff_layout') is None:
-        kwargs['cutoff_layout'] = _Cutoff(caps[:kwargs['candidates'].shape[0]])
+    return None if caps is None else _Cutoff(caps[:batch_size])
+
+
+def _accept(original, *args, **kwargs):
+    if kwargs.get('cutoff_layout') is None:
+        kwargs['cutoff_layout'] = cutoff_layout(kwargs['candidates'].shape[0])
     return original(*args, **kwargs)
 
 

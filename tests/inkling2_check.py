@@ -256,9 +256,10 @@ def test_mtp_hooks():
     # Test FP8 draft lm_head (torch._scaled_mm requires SM89+; mtp.py installs this hook on SM89+ only)
     if torch.cuda.get_device_capability() >= (8, 9):
         head = types.SimpleNamespace(weight=torch.nn.Parameter((torch.randn(V, H, device='cuda', dtype=torch.bfloat16) * 0.02)))
-        mtp._quantize_lm_head(head)
+        from xtier.packs.speculative import draft_lmhead_fp8
+        draft_lmhead_fp8.quantize_lm_head(head)
         x = (torch.randn(7, H, device='cuda', dtype=torch.bfloat16) * 0.5)
-        y_fp8 = mtp._draft_project(lambda h, l: torch.nn.functional.linear(h, l.weight), x, head)
+        y_fp8 = draft_lmhead_fp8.draft_project(lambda h, l: torch.nn.functional.linear(h, l.weight), x, head)
         y_bf16 = torch.nn.functional.linear(x, head.weight)
         rel_lm = (y_fp8.float() - y_bf16.float()).norm().item() / y_bf16.float().norm().item()
         assert rel_lm < 0.05, f'Draft LM head FP8 rel_l2={rel_lm}'
@@ -283,7 +284,7 @@ def test_phase_bc_optimizations():
     print('[5/5] Phase B/C optimizations (kv_fp4 far-tile, _mix_norm int32, fp8 int64, _project_sources, full-GPU zero-RAM, cold.relink)...')
     from xtier.packs.inkling2.kv_fp4 import decode_partials_nvfp4, write_nvfp4_mha, unpack_active_pages_to_bf16
     from xtier.packs.inkling2 import mtp, attn
-    from xtier.packs.glm5_next import fp8_weights as fw
+    from xtier.packs import _fp8_weights as fw
     from xtier.backend.prefill import Prefill
     from xtier.cache.pool import LayerPool
     from xtier.cache.prefill import resident_prefill

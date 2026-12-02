@@ -144,7 +144,9 @@ def detect_scopes(files):
             scopes.add('glm53')
         if f.startswith(('xtier/packs/deepseek_v4/', 'configs/ds41-')):
             scopes.add('ds41')
-        if f.startswith(('xtier/packs/qwen3_next/', 'configs/qwen38-')):
+        if f == 'xtier/packs/_fp8_weights.py':
+            scopes.update(('glm53', 'hy4', 'inkling2'))
+        if f.startswith(('xtier/packs/qwen4_exp/', 'configs/qwen38-')):
             scopes.add('qwen38')
         if f in ('SGLANG_COMMIT', 'tools/hook_sources.json', 'constraints.txt') or f.startswith('xtier/packs/__init__'):
             scopes.add('hooks')
@@ -169,18 +171,28 @@ def select_tier1_tests(scopes):
         add('kvstore_check', [py, 'tests/kvstore_check.py'])
         add('kvstore_bridge_check', [py, 'tests/kvstore_bridge_check.py'])
         add('kv_isolation_check', [py, 'tests/kv_isolation_check.py'])
+    def add_preset_suite(preset, include_mailbox=False):
+        add(f'formats_check:{preset}', [py, 'tests/formats_check.py', '--preset', preset], preset)
+        add(f'cache_check:{preset}', [py, 'tests/cache_check.py', '--preset', preset], preset)
+        if include_mailbox:
+            add(f'mailbox_check:{preset}', [py, 'tests/mailbox_check.py', '--preset', preset], preset)
+        add(f'hybrid_prefill_check:{preset}', [py, 'tests/hybrid_prefill_check.py', '--preset', preset], preset)
+        add(f'resident_prefill_check:{preset}', [py, 'tests/resident_prefill_check.py', '--preset', preset], preset)
+        add(f'miss_gpu_check:{preset}', [py, 'tests/miss_gpu_check.py', '--preset', preset], preset)
+
     if 'core' in sc:
         add('fp8_weights_check', [py, 'tests/fp8_weights_check.py'])
         add('elastic_check', [py, 'tests/elastic_check.py'])
+        add('pool_wrap_check', [py, 'tests/pool_wrap_check.py'])
         add('rows_tinylfu_check', [py, 'tests/rows_tinylfu_check.py'])
         add('graph_poison_check', [py, 'tests/graph_poison_check.py'])
         add('tables_check', [py, 'tests/tables_check.py'])
         add('prefill_cpu_share_check', [py, 'tests/prefill_cpu_share_check.py'])
         add('pin_budget_check', [py, 'tests/pin_budget_check.py'])
         add('cold_safety_check', [py, 'tests/cold_safety_check.py'])
+        add('tail_skip_check', [py, 'tests/tail_skip_check.py'], 'ds41_1017')
         for preset in ('glm53', 'ds41_1017', 'hy4flash'):
-            add(f'cache_check:{preset}', [py, 'tests/cache_check.py', '--preset', preset], preset)
-            add(f'mailbox_check:{preset}', [py, 'tests/mailbox_check.py', '--preset', preset], preset)
+            add_preset_suite(preset, include_mailbox=True)
     if 'inkling2' in sc:
         add('inkling2_check', [py, 'tests/inkling2_check.py'])
         add('fp8_weights_check', [py, 'tests/fp8_weights_check.py'])
@@ -189,13 +201,12 @@ def select_tier1_tests(scopes):
     if 'hy4' in sc:
         add('hy4_flash_check', [py, 'tests/hy4_flash_check.py'])
         add('fp8_weights_check', [py, 'tests/fp8_weights_check.py'])
-        add('cache_check:hy4flash', [py, 'tests/cache_check.py', '--preset', 'hy4flash'], 'hy4flash')
-        add('mailbox_check:hy4flash', [py, 'tests/mailbox_check.py', '--preset', 'hy4flash'], 'hy4flash')
+        add_preset_suite('hy4flash', include_mailbox=True)
     if 'glm53' in sc:
         add('fp8_weights_check', [py, 'tests/fp8_weights_check.py'])
         add('glm_indexer_torch_check', [py, 'tests/glm_indexer_torch_check.py'])
         add('spec_truncate_check', [py, 'tests/spec_truncate_check.py'])
-        add('cache_check:glm53', [py, 'tests/cache_check.py', '--preset', 'glm53'], 'glm53')
+        add_preset_suite('glm53')
     if sc & {'core', 'hooks', 'speculative', 'ds41', 'qwen38', 'glm53', 'hy4', 'inkling2'}:
         add('recall_universal_check', [py, 'tests/recall_universal_check.py'])
     if 'speculative' in sc:
@@ -204,12 +215,14 @@ def select_tier1_tests(scopes):
     if 'ds41' in sc:
         add('ds_sparse_mla_check', [py, 'tests/ds_sparse_mla_check.py'])
         add('ds_mhc_inplace_check', [py, 'tests/ds_mhc_inplace_check.py'])
+        add('ds_mhc_post_check', [py, 'tests/ds_mhc_post_check.py'])
+        add('engram_ragged_check', [py, 'tests/engram_ragged_check.py'])
         add('ds_sm120_indexer_check', [py, 'tests/ds_sm120_indexer_check.py'])
         add('ds_mxfp8_rows_check', [py, 'tests/ds_mxfp8_rows_check.py'])
         add('ds_wo_a_check', [py, 'tests/ds_wo_a_check.py'])
         add('ds_w8a16_check', [py, 'tests/ds_w8a16_check.py'])
         add('draft_lmhead_fp8_check', [py, 'tests/draft_lmhead_fp8_check.py'])
-        add('cache_check:ds41_1017', [py, 'tests/cache_check.py', '--preset', 'ds41_1017'], 'ds41_1017')
+        add_preset_suite('ds41_1017')
     if 'qwen38' in sc:
         add('qsa_decode_check', [py, 'tests/qsa_decode_check.py'])
         add('qsa_fp4_check', [py, 'tests/qsa_fp4_check.py'])
@@ -217,7 +230,7 @@ def select_tier1_tests(scopes):
         add('qsa_prefill_check', [py, 'tests/qsa_prefill_check.py'])
         add('hc_mix_check', [py, 'tests/hc_mix_check.py'])
         add('ple_blocks_check', [py, 'tests/ple_blocks_check.py'])
-        add('cache_check:qwen38', [py, 'tests/cache_check.py', '--preset', 'qwen38'], 'qwen38')
+        add_preset_suite('qwen38')
     if 'platform' in sc:
         add('fp4_decode_check', [py, 'tests/fp4_decode_check.py'])
         add('fp8_decode_check', [py, 'tests/fp8_decode_check.py'])

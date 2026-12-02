@@ -11,7 +11,7 @@
 | **Tier 0（静态与契约门禁）** | **~10 s**（无 GPU） | 每次提交 / 推 `main` | `repo_check`、`planner_check`、`console_check --fast`（成对采样覆盖全部卡片，替代 280 万笛卡尔积）、`check_sglang --strict`（改核心/平台/钩子时同步跑 `--emulate sm86`） |
 | **Tier 1（差异感知单层 GPU 单测）** | **1–3 min** | 每次推 `main` / 小改动 | 根据 `git diff --name-only <base>` 自动匹配受影响模块的单测与代表 preset（`glm53` NVFP4 / `ds41_1017` MXFP4 / `hy4flash` NVFP4 top-16 / 各模型 pack 单测） |
 | **Tier 2（代表模型快检，单次启动）** | **5–7 min / 模型** | 常规推送 `main` / 候选版本 | 仅改单个模型 pack 时跑该模型；改核心层时跑代表锚点模型（覆盖 NVFP4 + MXFP4 + SWA/DSA + EAGLE/DSpark + Engram）。每个模型**只启动一次**，串行跑完 5 项门禁：启动与零致命日志扫描 → 4 块 2 并发照抄 → 2×4096 PPL → bs=1/并发 decode 速度 → 64K 大海捞针 + 零显存分配重试 |
-| **Tier 3（全量发布清单，见下 §1–§5）** | **1.5–3 h** | 大版本发版 / 跟进 SGLang 主线 | **仅校验最新 3 个主力模型**（当前：`inkling2`、`hy4flash`、`ds41`）的 520K/950K 长上下文、15 分钟 `dsh`、`abuse_test`、`2^31` 回绕、`SM86` 真机/模拟、干净 checkout 演练；**其余较早模型**（如 `glm53` 等）统一走 **Tier 2 快速校验通道** |
+| **Tier 3（全量发布清单，见下 §1–§5）** | **1.5–3 h** | 大版本发版 / 跟进 SGLang 主线 | **仅校验指定的主力模型**（当前：`ds41`、`glm53`、`inkling2`，执行前先确认清单）的 520K/950K 长上下文、15 分钟 `dsh`、`abuse_test`、`2^31` 回绕、`SM86` 真机/模拟、干净 checkout 演练；**其余模型**（`hy4flash`、`qwen38` 等）统一走 **Tier 2 快速校验通道** |
 
 ```bash
 # 仅跑 Tier 0 + Tier 1（~1–3 min）
@@ -57,10 +57,10 @@ export CUDA_HOME=<venv>/lib/python3.12/site-packages/nvidia/cu13 PATH=$CUDA_HOME
 | 不需要模型 | `fp4_decode_check` `fp8_decode_check` `fp8_encode_check` `qsa_decode_check` `qsa_fp4_check` `qsa_fp8_check` `qsa_prefill_check` `ds_sparse_mla_check` `ds_fp8_soft_check` `hc_mix_check` `ple_blocks_check` `swiglu_oai_check` `spec_truncate_check` `glm_indexer_torch_check` `draft_bf16_check` `draft_lmhead_fp8_check` `ds_mxfp8_rows_check` `fp8_weights_check` `elastic_check` `elastic_need_check` `elastic_release_check` `elastic_chunk_check` `elastic_critical_check` `tables_check` `table_lookup_check` `ds_wo_a_check` `ds_w8a16_check` `direct_load_check` `pool_wrap_check` `prefill_errors_check` `startup_checks_check` `hy4_flash_check` `sm89_block_fp8_check` |
 | 主力模型（`--preset hy4flash`、`ds41_1017`、`qwen38`，另按需带 `glm53`） | `formats_check`；`mailbox_check --threads N`；`cache_check --threads N --slots 64`；`hybrid_prefill_check --threads N --slots 64 --lengths 100,500,1000`；`resident_prefill_check`；`miss_gpu_check --threads N`；DeepSeek 另跑 `prefill_fp4_retry_check`（SM120 的 FP4 prefill 失败后重跑）、`prefill_cpu_share_check --threads N`（CPU 分担 prefill） |
 | CPU 模拟多卡 | `tp_check --preset glm53 --tp 2` |
-| 冷专家（往盘上写测试数据） | `cold_punch_check DIR`（再用 `XTIER_COLD_UNITS=3` 跑一次）；`cold_sole_copy_check DIR`；`cold_passes_check DIR1 DIR2`；`cold_prefill_check --store DIR1 DIR2` |
-| 两张卡 | `second_gpu_check` |
+| 冷专家（往支持 O_DIRECT 的 NVMe 目录写测试数据） | `python tests/cold_check.py --lib-dir build/engine --trace TRACE --x 0.1 0.2 0.3 --store DIR1 DIR2`；`python tests/cold_punch_check.py DIR`（再用 `XTIER_COLD_UNITS=3 python tests/cold_punch_check.py DIR` 跑一次）；`python tests/cold_sole_copy_check.py DIR`；`python tests/cold_passes_check.py DIR1 DIR2`；`python tests/cold_prefill_check.py --store DIR1 DIR2 --x 0.3 --lengths 1024,3000,8192` |
+| 两张卡 | `python tests/second_gpu_check.py --preset qwen38 --threads 30 --out /tmp/second_gpu_check` |
 
-路径和模型位置写在脚本开头，换机器要改。`tools/check_sglang.py --strict` 也要通过：除了钩子目标和 import 都在，还比对被钩函数的源码指纹（[tools/hook_sources.json](../tools/hook_sources.json)，不看注释、文档字符串和排版）和 XTier 带默认值读取的上游属性。跟进 SGLang 后，逐个看完它列出的改动，再用 `--write-sources` 记下新提交的指纹（`--emulate sm86` 再记一次 SM86 才挂的钩子）。
+路径和模型位置写在脚本开头，换机器要改。`tools/check_sglang.py --strict` 也要通过：除了钩子目标和 import 都在，还比对被钩函数的源码指纹（[tools/hook_sources.json](../tools/hook_sources.json)，不看注释、文档字符串和排版）和 XTier 带默认值读取的上游属性。跟进 SGLang 后，逐个看完它列出的改动并确认该钩子是否已被上游修复而可以退役，再用 `--write-sources` 记下新提交的指纹（`--emulate sm86` 再记一次 SM86 才挂的钩子）。
 
 CPU 引擎改了的话，再用线程检查（TSan）和内存检查（ASan、UBSan）构建引擎跑一遍并发驱动程序，0 报告：`tests/engine_san.sh thread|address DIR`（DIR 在支持 O_DIRECT 的盘上）。
 

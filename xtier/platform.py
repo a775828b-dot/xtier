@@ -16,12 +16,6 @@
   DeepSeek's 100 GB Engram files; POSIX_FADV_WILLNEED would read only one read-ahead window), so the loading thread
   copies from the page cache instead of faulting the files in page by page. A pass that takes a few tensors per file
   (a speculative draft loading from the target's checkpoint) reads no file ahead.
-- Token-id sync at TP 1: SGLang's sampler all-reduces the sampled ids over the TP group whenever a request has a
-  grammar (tool calls with a constrained parser, e.g. GLM-5.3's glm47) and skips that only by flag, not by group size.
-  At TP 1 the all-reduce over one rank is the identity, but its first call makes NCCL set up a communicator and
-  cudaMalloc its buffers (512 MB); after a large prefill the device is full and the server dies (GLM-5.3 on the RTX
-  PRO 5000, 10-24: "Failed to CUDA calloc 536870912 bytes" on the first tool request after a 64K prefill). XTier skips
-  the call when the group has one rank.
 - MXFP8 GEMMs at prefill sizes on SM120: SGLang tunes FlashInfer's GEMM tactics on a dummy decode forward, so the
   autotune cache holds the MXFP8 GEMM for 1-16 rows only; every prefill call misses and FlashInfer falls back to
   tactic 0, the 128 x 32 tile of its SM120 CUTLASS configs (128 x 32, 128 x 64, 128 x 128, each without and with A/B
@@ -36,13 +30,6 @@
   stores through float8e4nv, which Triton has only from SM89 on, so it does not compile; its TileLang version (the
   ROCm path; CUDA's cuda_fp8.h converts in software there) gives the same bytes and scales: bitwise on the RTX PRO
   5000 against the Triton kernel, both scale formats, and again built for sm_86 (tools/arch_check.py --emulate sm86).
-- JIT build cache behind a symlinked cache directory: SGLang's content-addressed JIT cache keeps a build's own
-  generated sources out of its dependency list by ``path.is_relative_to(build_dir)``, with ``path`` resolved but
-  ``build_dir`` (the staging directory under ``~/.cache/sglang/jit``) not. When ``~/.cache`` is a symlink (moved to a
-  data disk on a rented machine), the generated wrapper is recorded by its absolute staging path
-  (``.staging-<uuid>/cuda.cu``), no published build ever matches again, and every start compiles every JIT kernel
-  anew: on an RTX 3090 the Marlin W8A16 GEMM takes about 5 minutes, once per TP rank (the second rank finds no usable
-  build either). XTier resolves ``build_dir`` first.
 - CPU multimodal image/video decoding & bounded worker pool (``install_serving``, ``XTIER_CPU_IMAGE=1`` default,
   ``XTIER_MM_CPU_WORKERS``): SGLang's multimodal processors default to ``gpu_image_decode=True`` (nvJPEG on CUDA),
   GPU fast image preprocessing (``retry_on_cpu_after_gpu_oom=False``), and ``SGLANG_CPU_WORKERS=os.cpu_count()``
@@ -77,7 +64,6 @@ import threading
 logger = logging.getLogger(__name__)
 TILELANG_TARGET = 'tilelang.backend.target.auto_detect_target'
 DROP_FILE_CACHE = 'sglang.srt.model_loader.weight_utils._drop_file_cache_after_load'
-TOKEN_SYNC = 'sglang.srt.layers.sampler.Sampler._sync_token_ids_across_tp'
 MXFP8_TUNER = 'flashinfer.autotuner.autotuner.AutoTuner.choose_one'
 FREEZE_GC = 'sglang.srt.entrypoints.http_server._freeze_gc_after_server_warmup'
 PARALLEL_TOKENIZE = 'sglang.srt.managers.tokenizer_manager.TokenizerManager._tokenize_texts'
@@ -95,7 +81,6 @@ MM_PROC_WORKERS = (
     '._resolve_auto_mm_processor_worker_num'
 )
 ACT_QUANT = 'sglang.kernels.ops.quantization.act_quant_triton.act_quant'
-JIT_DEPS = 'sglang.kernels.jit.utils.compile.cache._to_entries'
 BLOCK_FP8_TRITON = 'sglang.kernels.ops.gemm.fp8_kernel.w8a8_block_fp8_matmul_triton'
 SWA_PREPARE_CACHE = 'sglang.srt.mem_cache.unified_cache.components.swa.SWAComponent.prepare_for_caching_req'
 EAGLE_CAPTURE_GRAPHS = 'sglang.srt.speculative.eagle_worker_v2.EagleDraftWorker._capture_cuda_graphs'
@@ -198,13 +183,6 @@ def _drop_file_cache(original, path, *args, **kwargs):
     return original(path, *args, **kwargs)
 
 
-def _sync_token_ids(original, self, *args, **kwargs):
-    import torch.distributed as dist
-    group = getattr(self, 'tp_sync_group', None)
-    if group is not None and dist.get_world_size(group) == 1:
-        return None   # an all-reduce over one rank: nothing to agree on, and no NCCL communicator to create
-    return original(self, *args, **kwargs)
-
 
 @functools.lru_cache
 def _sm120_mxfp8_tiles(device_index, runner_type, tactics):
@@ -253,11 +231,6 @@ def _act_quant(original, *args, **kwargs):
     from sglang.kernels.ops.quantization.act_quant_tilelang import act_quant
     return act_quant(*args, **kwargs)
 
-
-def _jit_deps_resolved(original, *args, **kwargs):
-    if 'build_dir' in kwargs:
-        kwargs['build_dir'] = kwargs['build_dir'].resolve()
-    return original(*args, **kwargs)
 
 
 @functools.lru_cache(maxsize=8)
@@ -809,17 +782,12 @@ def install(registry, hook_type) -> list[str]:
     if os.path.exists('/proc/self/maps'):
         registry.register(DROP_FILE_CACHE, _drop_file_cache, hook_type.AROUND)
         fixes.append('checkpoint-page-out')
-    registry.register(TOKEN_SYNC, _sync_token_ids, hook_type.AROUND)
-    fixes.append('tp1-token-sync')
     if importlib.util.find_spec('tilelang') is not None:   # acts below SM89 only
         registry.register(ACT_QUANT, _act_quant, hook_type.AROUND)
         fixes.append('fp8-act-quant-below-sm89')
     if importlib.util.find_spec('flashinfer') is not None and os.environ.get('XTIER_MXFP8_PREFILL_TILE', '1') != '0':
         registry.register(MXFP8_TUNER, _choose_one, hook_type.AROUND)
         fixes.append('sm120-mxfp8-prefill-tile')
-    if importlib.util.find_spec('sglang.kernels.jit.utils.compile') is not None:
-        registry.register(JIT_DEPS, _jit_deps_resolved, hook_type.AROUND)
-        fixes.append('jit-cache-symlinked-dir')
     if importlib.util.find_spec('sglang.kernels.ops.gemm.fp8_kernel') is not None:
         registry.register(BLOCK_FP8_TRITON, _w8a8_block_fp8_sm89, hook_type.AROUND)
         fixes.append('sm89-block-fp8-split-k')

@@ -6,6 +6,7 @@ Ported from lkqmoe 0.5.6 ``zerocopy.py``.
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
 BLOCK = 1024
 
@@ -68,3 +69,20 @@ def unpack(slot, m, out, H, out_bf16=False, scale=1.0):
     else:
         _unpack[(triton.cdiv(n, BLOCK),)](Pointer(slot[3], torch.int32), Pointer(out, torch.int32), 1.0,
                                           n, BLOCK, OUT_BF16=False, HAS_SCALE=False)
+
+
+@triton.jit
+def gated_act(g, u, LIMIT, ALPHA: tl.constexpr = 1.0, BETA: tl.constexpr = 0.0,
+              GATE_CAP: tl.constexpr = 0.0, UP_CAP: tl.constexpr = 0.0):
+    """MoE gated activation in FP32: optional SwiGLU clamp, soft-capped SiTU, GPT-OSS SwiGLU, or SiLU."""
+    if LIMIT > 0:
+        u = tl.minimum(tl.maximum(u, -LIMIT), LIMIT)
+        g = tl.minimum(g, LIMIT)
+    if GATE_CAP > 0.0 or UP_CAP > 0.0:   # Soft-capped SiTU (Inkling-2)
+        sig = 1.0 / (1.0 + tl.exp(-g))
+        gc = GATE_CAP * libdevice.tanh(g / GATE_CAP) if GATE_CAP > 0.0 else g
+        uc = UP_CAP * libdevice.tanh(u / UP_CAP) if UP_CAP > 0.0 else u
+        return gc * sig * uc
+    if ALPHA != 1.0 or BETA != 0.0:   # GPT-OSS SwiGLU (MiniMax M3)
+        return g / (1.0 + tl.exp(-ALPHA * g)) * (u + BETA)
+    return g / (1.0 + tl.exp(-g)) * u

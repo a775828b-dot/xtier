@@ -188,7 +188,7 @@ def check_pool_between():
 def check_dfly():
     from types import SimpleNamespace
     from sglang.srt.configs.hy_v4_flash import SPARSE_ATTENTION, SLIDING_ATTENTION
-    from xtier.packs.glm5_next import fp8_weights
+    from xtier.packs import _fp8_weights as fp8_weights
     from xtier.packs.hy4_flash import dfly
 
     dev = 'cuda'

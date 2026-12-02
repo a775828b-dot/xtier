@@ -61,7 +61,7 @@ assert partial.miss is not None and full.miss is None
 ref.miss = None
 g = torch.Generator().manual_seed(20261028)
 print(f'{A.preset}: H {H} I {I} E {E} top-{K}, {S} cached, {len(prefill.shards)} NUMA shards, '
-      f'{pool_mod._miss[(H, I)][0].numel() / 2**20:.0f} MiB staging', flush=True)
+      f'{pool_mod._miss[(H, I, prefill.scale_format)][0].numel() / 2**20:.0f} MiB staging', flush=True)
 
 
 def case(m):

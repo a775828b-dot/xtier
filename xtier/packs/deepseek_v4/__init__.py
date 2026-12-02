@@ -42,11 +42,8 @@
   (``XTIER_DS_WO_A``, default on; the 1017 pipeline's LKQMOE_DS41_WO_A_TRITON / _FP8): SGLang dequantizes the 32 x 32
   block FP8 wo_a to BF16 and cuBLAS runs the einsum on an SM80 WMMA kernel, 71-75 us per layer at the DSpark
   verify's 6 tokens on the RTX PRO 5000, the FP8 kernel 30 us; see wo_a.py.
-- Indexer decode scored from the request table (``XTIER_DS_PAGED_INDEXER``, default on): SGLang takes its paged
-  FP4 index logits and fused top-k v2 on SM90 only; on SM120 it gathers every row's slots over the graph capacity
-  and selects with torch.topk. Nothing on the paged path is SM90-only; see paged_indexer.py. RTX PRO 5000, DSpark,
-  16K context: the indexer's kernels 1.08 -> 0.33 ms per decode step, the main stream's work 15.4 -> 13.7 ms;
-  agent_bench long responses 33.0 -> 32.5 ms per step.
+- SM120 native FP8/FP4 DSA indexer (``XTIER_DS_SM120_INDEXER``, default on; ``dsa_indexer_sm120.py``): replaces
+  SGLang's SM120 fallback gather + ``torch.topk`` with native SM120 paged scoring and fused top-k.
 - (Until SGLang main e22a530 of 2026-10-23 prompts were tokenized here as DeepSeek's deepseek-recipe does; SGLang now
   renders V4 / V4.1 chat prompts with deepseek-recipe itself.)
 - Attention below SM90 (sparse_mla.py; RTX 30 / 40 series): off SM120 SGLang serves every DeepSeek V4 attention call
@@ -81,7 +78,6 @@ HASHER = 'sglang.srt.layers.engram.EngramHasher'
 FORWARD_BATCH_INIT = 'sglang.srt.model_executor.forward_batch_info.ForwardBatch.init_new'
 TAIL_LAYOUT = 'sglang.srt.layers.attention.deepseek_v4_backend.late_layer_tail_layout'
 DSPARK_DRAFT = 'sglang.srt.models.deepseek_v4_dspark.DeepseekV4ForCausalLMDSpark'
-DRAFT_PROJECT = 'sglang.srt.models.dspark.project_through_lm_head'
 FP8_CONFIGS = 'sglang.kernels.ops.gemm.fp8_kernel.get_w8a8_block_fp8_configs'
 REPLAY_TAIL = 'sglang.srt.models.deepseek_v4_replay_tail.DecoderReplayTail.maybe_create'
 MXFP8_LINEAR = 'sglang.srt.layers.quantization.fp8_utils.flashinfer_mxfp8_blockscaled_linear'
@@ -91,7 +87,6 @@ SPARSE_PREFILL = 'sglang.srt.layers.attention.deepseek_v4_backend.DeepseekV4Attn
 FP8_CONFIG_DIR = Path(__file__).with_name('fp8_configs')
 ENGRAM_LAYERS = 2   # DeepSeek V4.1 Flash has two Engram layers (1 and 14); the cache budget is split over them
 ROW_BYTES, SCALE_BYTES, BLOCK = 256, 8, 32   # an FP8 E4M3 row of 256 with one E8M0 scale per 32
-FP8_MAX = 448.0
 _prefetching = {}   # Engram layer's hash index -> (its EngramEmbedding on the row table, side stream); one target model
 _next_chunk_windows = [None]
 _last_hasher = [None]
@@ -351,42 +346,6 @@ def _owned_rows(self, indices):
     return out_rows
 
 
-def _quantize_lm_head(lm_head):
-    """Row-scaled FP8 E4M3 copy of a BF16 LM head for the draft: (weight [vocab, hidden], scales [1, vocab])."""
-    weight = lm_head.weight.data
-    n, k = weight.shape
-    qweight = torch.empty((n, k), dtype=torch.float8_e4m3fn, device=weight.device)
-    scale = torch.empty((n, 1), dtype=torch.float32, device=weight.device)
-    for start in range(0, n, 8192):   # bounded FP32 transients
-        rows = weight[start:start + 8192].float()
-        sc = rows.abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / FP8_MAX
-        qweight[start:start + 8192] = (rows / sc).to(torch.float8_e4m3fn)
-        scale[start:start + 8192] = sc
-    lm_head._xtier_draft_fp8 = (qweight, scale.t().contiguous())
-    logger.info('xtier: DSpark draft LM head as a row-scaled FP8 copy %s (%.2f GiB)', tuple(qweight.shape),
-                qweight.numel() / 2**30)
-
-
-def _attach_shared(result, self, *args, **kwargs):
-    """After the DSpark draft attached the target's LM head (before its graphs are captured)."""
-    head = getattr(self, 'lm_head', None)
-    if (head is not None and getattr(head, 'weight', None) is not None and head.weight.dtype == torch.bfloat16
-            and head.weight.dim() == 2 and getattr(head, '_xtier_draft_fp8', None) is None):
-        _quantize_lm_head(head)
-    return result
-
-
-def _draft_project(original, hidden, lm_head):
-    packed = getattr(lm_head, '_xtier_draft_fp8', None)
-    if packed is None:
-        return original(hidden, lm_head)
-    qweight, scale = packed
-    x = hidden.reshape(-1, hidden.shape[-1]).float()
-    sx = x.abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / FP8_MAX
-    out = torch._scaled_mm((x / sx).to(torch.float8_e4m3fn), qweight.t(), scale_a=sx, scale_b=scale,
-                           out_dtype=torch.bfloat16)
-    return out.view(*hidden.shape[:-1], qweight.shape[0])
-
 
 @functools.lru_cache
 def _tuned(N, K, block_n, block_k):
@@ -612,7 +571,8 @@ def _markov_step_bias(original, self, prev_tokens, *, hidden_states=None, state=
 
 
 def install(registry, hook_type):
-    from xtier.packs.deepseek_v4 import dsa_indexer_sm120, mhc_sm120, ragged_verify, recall, wo_a
+    from xtier.packs.deepseek_v4 import dsa_indexer_sm120, mhc_sm120, ragged_verify, wo_a
+    from xtier.packs.speculative import recall
 
     registry.register('sglang.srt.speculative.dspark_components.dspark_planner.DSparkVerifyPlanner.set_forced_budget_frac',
                       ragged_verify.forced_budget, hook_type.AFTER)
@@ -649,8 +609,8 @@ def install(registry, hook_type):
             registry.register(FORWARD_BATCH_INIT, _on_forward_batch_init, hook_type.AFTER)
         registry.register(TAIL_LAYOUT, _late_layer_tail_layout, hook_type.AROUND)
     if os.environ.get('XTIER_DRAFT_LMHEAD_FP8', '1') != '0' and torch.cuda.get_device_capability() >= (8, 9):
-        registry.register(f'{DSPARK_DRAFT}.attach_shared_modules', _attach_shared, hook_type.AFTER)
-        registry.register(DRAFT_PROJECT, _draft_project, hook_type.AROUND)
+        from xtier.packs.speculative import draft_lmhead_fp8
+        draft_lmhead_fp8.install(registry, hook_type, DSPARK_DRAFT)
     if os.environ.get('XTIER_DS_MARKOV_PAD2', '1') != '0' and torch.cuda.get_device_capability()[0] == 12:
         registry.register('sglang.srt.models.deepseek_v4_dspark.DSparkV4MarkovHead.step_bias',
                           _markov_step_bias, hook_type.AROUND)

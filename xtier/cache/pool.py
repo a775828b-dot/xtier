@@ -49,10 +49,9 @@ import time
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
 
 from xtier.arch import HW_FP4, e2m1_f16, e4m3_f32
-from xtier.backend.kernels import Pointer
+from xtier.backend.kernels import Pointer, gated_act
 
 logger = logging.getLogger(__name__)
 MAX_M = 24             # max tokens of a decode slot (m<=16 single tile, 17..24 weight-reuse 2x16 tiles)
@@ -234,18 +233,7 @@ def _gate_up(X, SLOT_LIST, SLOT_EXP, Q13, S13, G13, MID, M, H: tl.constexpr, I: 
             accu = tl.dot(xo, tl.trans(uh), accu)
     g = accg * tl.load(G13 + e * 2)
     u = accu * tl.load(G13 + e * 2 + 1)
-    if LIMIT > 0:
-        u = tl.minimum(tl.maximum(u, -LIMIT), LIMIT)
-        g = tl.minimum(g, LIMIT)
-    if GATE_CAP > 0.0 or UP_CAP > 0.0:   # Soft-capped SiTU (Inkling-2)
-        sig = 1.0 / (1.0 + tl.exp(-g))
-        gc = GATE_CAP * libdevice.tanh(g / GATE_CAP) if GATE_CAP > 0.0 else g
-        uc = UP_CAP * libdevice.tanh(u / UP_CAP) if UP_CAP > 0.0 else u
-        val = gc * sig * uc
-    elif ALPHA != 1.0 or BETA != 0.0:   # GPT-OSS SwiGLU (MiniMax M3)
-        val = g / (1.0 + tl.exp(-ALPHA * g)) * (u + BETA)
-    else:
-        val = g / (1.0 + tl.exp(-g)) * u
+    val = gated_act(g, u, LIMIT, ALPHA, BETA, GATE_CAP, UP_CAP)
     tl.store(MID + (row * BM + tok[:, None]) * I + n[None, :], val.to(tl.bfloat16), mask=sm)
 
 
@@ -352,35 +340,13 @@ def _gate_up_2x16(X, SLOT_LIST, SLOT_EXP, TOK_MASK, Q13, S13, G13, MID, M, H: tl
     if has_lo:
         g0 = accg0 * gg
         u0 = accu0 * gu
-        if LIMIT > 0:
-            u0 = tl.minimum(tl.maximum(u0, -LIMIT), LIMIT)
-            g0 = tl.minimum(g0, LIMIT)
-        if GATE_CAP > 0.0 or UP_CAP > 0.0:
-            sig0 = 1.0 / (1.0 + tl.exp(-g0))
-            gc0 = GATE_CAP * libdevice.tanh(g0 / GATE_CAP) if GATE_CAP > 0.0 else g0
-            uc0 = UP_CAP * libdevice.tanh(u0 / UP_CAP) if UP_CAP > 0.0 else u0
-            val0 = gc0 * sig0 * uc0
-        elif ALPHA != 1.0 or BETA != 0.0:
-            val0 = g0 / (1.0 + tl.exp(-ALPHA * g0)) * (u0 + BETA)
-        else:
-            val0 = g0 / (1.0 + tl.exp(-g0)) * u0
+        val0 = gated_act(g0, u0, LIMIT, ALPHA, BETA, GATE_CAP, UP_CAP)
         tm0 = (tok0[:, None] < M) & (((mlo >> tok0[:, None]) & 1) != 0)
         tl.store(MID + (row * STRIDE_M + tok0[:, None]) * I + n[None, :], val0.to(tl.bfloat16), mask=tm0)
     if has_hi:
         g1 = accg1 * gg
         u1 = accu1 * gu
-        if LIMIT > 0:
-            u1 = tl.minimum(tl.maximum(u1, -LIMIT), LIMIT)
-            g1 = tl.minimum(g1, LIMIT)
-        if GATE_CAP > 0.0 or UP_CAP > 0.0:
-            sig1 = 1.0 / (1.0 + tl.exp(-g1))
-            gc1 = GATE_CAP * libdevice.tanh(g1 / GATE_CAP) if GATE_CAP > 0.0 else g1
-            uc1 = UP_CAP * libdevice.tanh(u1 / UP_CAP) if UP_CAP > 0.0 else u1
-            val1 = gc1 * sig1 * uc1
-        elif ALPHA != 1.0 or BETA != 0.0:
-            val1 = g1 / (1.0 + tl.exp(-ALPHA * g1)) * (u1 + BETA)
-        else:
-            val1 = g1 / (1.0 + tl.exp(-g1)) * u1
+        val1 = gated_act(g1, u1, LIMIT, ALPHA, BETA, GATE_CAP, UP_CAP)
         tm1 = (tok1[:, None] < M) & (((mhi >> (tok1[:, None] - 16)) & 1) != 0)
         tl.store(MID + (row * STRIDE_M + tok1[:, None]) * I + n[None, :], val1.to(tl.bfloat16), mask=tm1)
 

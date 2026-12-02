@@ -13,8 +13,8 @@ import os
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
 
+from xtier.backend.kernels import gated_act
 from xtier.backend.prefill import _reduce
 from xtier.cache.pool import _halves, _mxfp8_tile, _tile_k
 
@@ -54,18 +54,7 @@ def _gate_up_tiles(X, ORDER, TILE_E, TILE_S, TILE_START, TILE_END, Q13, S13, G13
             accu = tl.dot(xo, tl.trans(uh), accu)
     g = accg * tl.load(G13 + e * 2)
     u = accu * tl.load(G13 + e * 2 + 1)
-    if LIMIT > 0:
-        u = tl.minimum(tl.maximum(u, -LIMIT), LIMIT)
-        g = tl.minimum(g, LIMIT)
-    if GATE_CAP > 0.0 or UP_CAP > 0.0:   # Soft-capped SiTU (Inkling-2)
-        sig = 1.0 / (1.0 + tl.exp(-g))
-        gc = GATE_CAP * libdevice.tanh(g / GATE_CAP) if GATE_CAP > 0.0 else g
-        uc = UP_CAP * libdevice.tanh(u / UP_CAP) if UP_CAP > 0.0 else u
-        val = gc * sig * uc
-    elif ALPHA != 1.0 or BETA != 0.0:   # GPT-OSS SwiGLU (MiniMax M3)
-        val = g / (1.0 + tl.exp(-ALPHA * g)) * (u + BETA)
-    else:
-        val = g / (1.0 + tl.exp(-g)) * u
+    val = gated_act(g, u, LIMIT, ALPHA, BETA, GATE_CAP, UP_CAP)
     tl.store(MID + r[:, None].to(tl.int64) * I + n[None, :], val.to(tl.bfloat16), mask=rm[:, None])
 
 

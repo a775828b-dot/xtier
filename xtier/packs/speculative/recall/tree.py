@@ -37,32 +37,30 @@ _TRUE = ("1", "true", "yes", "on")
 
 
 def env_value(name: str, default: str = "", environ=None) -> str:
-    """``YEE_<name>`` first, then the recall aliases ``RECALL_ACCEL_<name>``, ``SGLANG_D_RECALL_<name>``,
-    ``VLLM_D_RECALL_<name>`` (the same order as every other Yee switch). Blank counts as unset."""
+    """Read environment variable ``name``; blank counts as unset."""
     env = os.environ if environ is None else environ
-    for prefix in ("YEE_", "RECALL_ACCEL_", "SGLANG_D_RECALL_", "VLLM_D_RECALL_"):
-        v = env.get(prefix + name)
-        if v is not None and str(v).strip():
-            return str(v).strip()
+    v = env.get(name)
+    if v is not None and str(v).strip():
+        return str(v).strip()
     return default
 
 
 def tree_enabled(environ=None) -> bool:
-    """YEE_TREE (default 1): candidates merge into the head's tree where it has one, else the best chain is picked."""
-    return env_value("TREE", "1", environ).lower() in _TRUE
+    """XTIER_RECALL_TREE (default 1): candidates merge into the head's tree where it has one, else the best chain is picked."""
+    return env_value("XTIER_RECALL_TREE", "1", environ).lower() in _TRUE
 
 
 def tree_k(environ=None) -> int:
-    """YEE_TREE_K (default 2, 0..3): recalled branches a round may add."""
+    """XTIER_RECALL_TREE_K (default 2, 0..3): recalled branches a round may add."""
     try:
-        return max(0, min(3, int(float(env_value("TREE_K", str(DEFAULT_K), environ)))))
+        return max(0, min(3, int(float(env_value("XTIER_RECALL_TREE_K", str(DEFAULT_K), environ)))))
     except ValueError:
         return DEFAULT_K
 
 
 def tree_nodes(default: int, environ=None) -> int:
-    """YEE_TREE_NODES (default: the head's own num_draft_tokens): nodes a merged tree keeps, the root included."""
-    raw = env_value("TREE_NODES", "", environ)
+    """XTIER_RECALL_TREE_NODES (default: the head's own num_draft_tokens): nodes a merged tree keeps, the root included."""
+    raw = env_value("XTIER_RECALL_TREE_NODES", "", environ)
     try:
         return max(1, int(raw)) if raw else int(default)
     except ValueError:
@@ -434,7 +432,7 @@ def verify_specinfer(tree: Tree, p_at: Callable[[int], np.ndarray], q_at: Callab
 
 def propose(engine, rid, n: Optional[int] = None):
     """What a chain-only head's plan asks the engine for: ``propose_select`` (the best of every distinct candidate)
-    under YEE_TREE, else ``propose``; an engine without ``propose_select`` (an older core, a test double) keeps
+    under XTIER_RECALL_TREE, else ``propose``; an engine without ``propose_select`` (an older core, a test double) keeps
     ``propose``."""
     sel = getattr(engine, "propose_select", None)
     overridden = "propose" in getattr(engine, "__dict__", {})  # a propose replaced on the instance is what runs

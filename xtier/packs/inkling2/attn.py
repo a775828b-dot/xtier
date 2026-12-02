@@ -81,7 +81,7 @@ def _linear_slice(layer, x, start, end):
     b = getattr(layer, 'bias', None)
     b_sl = None if b is None else b[start:end]
     if sc is not None:
-        from xtier.packs.glm5_next import fp8_weights
+        from xtier.packs import _fp8_weights as fp8_weights
         w_sl = layer.weight[start:end].contiguous()
         s_sl = sc[start:end].contiguous()
         x2 = x.reshape(-1, x.shape[-1])

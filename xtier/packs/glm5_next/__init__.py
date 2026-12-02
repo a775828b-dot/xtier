@@ -13,7 +13,7 @@
   fails on the packed tensors. For a GLM-5.3 draft the check does not fire (the config keeps its methods), unless the
   checkpoint excludes the NextN layer from its quantization (NVIDIA's ModelOpt checkpoint: BF16); with XTIER_DRAFT=1
   the CPU engine then takes those experts as NVFP4 (formats.Bf16AsNvFp4).
-- FP8 storage of the BF16 attention and dense weights (XTIER_FP8_WEIGHTS=1, fp8_weights.py): ~15 GB read every
+- FP8 storage of the BF16 attention and dense weights (XTIER_FP8_WEIGHTS=1, packs/_fp8_weights.py): ~15 GB read every
   decode step become ~7.5 GB; W8A16 decode kernel, W8A8 prefill for XTIER_FP8_W8A8_PREFILL.
 - DSA on a BF16 KV cache with SGLang's TileLang backend on GPUs with less than Hopper's shared memory per block
   (RTX 30 / 40 / 50 series, RTX PRO; 99-101 KB): its CUDA kernel for that case (sparse_attention_fwd_kernel_v2) is
@@ -114,7 +114,7 @@ def install(registry, hook_type):
         for name in kpool_fp8.LAUNCHERS:
             registry.register(f'{kpool_fp8.MODULE}.{name}', kpool_fp8.launcher, hook_type.AROUND)
     if os.environ.get('XTIER_FP8_WEIGHTS') == '1':
-        from xtier.packs.glm5_next import fp8_weights
+        from xtier.packs import _fp8_weights as fp8_weights
         method = 'sglang.srt.layers.quantization.unquant.UnquantizedLinearMethod'
         registry.register(f'{method}.apply', fp8_weights.apply, hook_type.AROUND)
         registry.register(f'{method}.apply_into', fp8_weights.apply_into, hook_type.AROUND)

@@ -15,20 +15,16 @@ Engine agnostic (numpy only). The semantics follow TensorFold's docs/recall.md:
 
 * the target model verifies every copied token, so replies are the same with Recall on, off or read-only.
 
-Eviction (``SGLANG_D_RECALL_EVICT`` / ``RECALL_EVICT``): ``fifo`` is the behaviour above, unchanged.
+Eviction (``XTIER_RECALL_EVICT``): ``fifo`` is the behaviour above, unchanged.
 ``heat`` (default) keeps a decayed heat score per 256-id segment (tokens the target accepted from a copy of
 it, plus a fraction of the duplicate ids an add skipped because it already held them) and copies hot segments
 into a separate hot zone that outlives the FIFO ring; the hot zone drops its lowest-heat entry when full.
 Hot entries are exact copies of recorded ids, so the verification guarantee is untouched.
 
-This package adds three interchangeable storage backends behind the very same record logic:
+Storage backends behind the record logic:
 
-* ``disk``   - chunk files in a directory (the original behaviour, unchanged);
-* ``memory`` - numpy int32 blocks in the process, nothing is written to disk;
-* ``cuda``   - torch int32 tensors on a GPU device, the 16-gram index stays on the host.
-
-All three keep the same add/lookup/continuation/clear/stats semantics; ``tests/test_backends_equiv.py``
-compares them on random sequences.
+* ``memory`` - numpy int32 blocks in the process, nothing is written to disk (default);
+* ``disk``   - chunk files in a directory (enabled when ``XTIER_RECALL_DIR`` is set).
 """
 from __future__ import annotations
 
@@ -86,8 +82,7 @@ SHARED_LOCK_WAIT = 10.0
 SHARED_ADD_WAIT = 5.0
 SHARED_REFRESH_WAIT = 0.5
 GEN_FILE = "generation"  # rewritten by every clear of a shared record: the other processes then read it again
-BACKENDS = ("disk", "memory", "cuda")
-DEFAULT_DEVICE = "cuda:0"
+BACKENDS = ("disk", "memory")
 # index density: how many hash slots one stored id gets. The 16-gram index is a direct-mapped hash table
 # (every position is inserted, a later window overwrites an older one in the same slot), so a sparse table
 # loses old windows once the pool is full. 0.25 slots per id is the 1.1.0 behaviour; the value is clamped.
@@ -95,104 +90,39 @@ DEFAULT_INDEX_DENSITY = 0.25
 MIN_INDEX_DENSITY = 1.0 / 64.0
 MAX_INDEX_DENSITY = 4.0
 
-# New environment variable names first, the old ones stay as fallback so an existing deployment keeps
-# working. Every read goes through :func:`_env` (new name wins, old name second).
 ENV_NEW = {
-    "on": "RECALL_ACCEL",
-    "dir": "RECALL_ACCEL_DIR",
-    "gib": "RECALL_ACCEL_GIB",
-    "backend": "RECALL_ACCEL_BACKEND",
-    "device": "RECALL_ACCEL_DEVICE",
-    "min_match": "RECALL_ACCEL_MIN_MATCH",
-    "prior": "RECALL_ACCEL_PRIOR",
-    "read_only": "RECALL_ACCEL_READ_ONLY",
-    "min_free_gib": "RECALL_ACCEL_MIN_FREE_GIB",
-    "tokenizer_dir": "RECALL_ACCEL_TOKENIZER_DIR",
-    "model_name": "RECALL_ACCEL_MODEL_NAME",
-    "mia_sitecustomize": "RECALL_ACCEL_MIA_SITECUSTOMIZE",
-    "evict": "RECALL_ACCEL_EVICT",
-    "hot_frac": "RECALL_ACCEL_HOT_FRAC",
-    "dedup_run": "RECALL_ACCEL_DEDUP_RUN",
-    "heat_halflife": "RECALL_ACCEL_HEAT_HALFLIFE_IDS",
-    "heat_seen_weight": "RECALL_ACCEL_HEAT_SEEN_WEIGHT",
-    "promote_tokens": "RECALL_ACCEL_PROMOTE_TOKENS",
-    "index_density": "RECALL_ACCEL_INDEX_DENSITY",
-    "shared": "RECALL_ACCEL_SHARED",
-    "qhash": "RECALL_ACCEL_QHASH",
-}
-ENV_OLD = {
-    "on": "SGLANG_D_RECALL",
-    "dir": "SGLANG_D_RECALL_DIR",
-    "gib": "SGLANG_D_RECALL_GIB",
-    "backend": "SGLANG_D_RECALL_BACKEND",
-    "device": "SGLANG_D_RECALL_DEVICE",
-    "min_match": "SGLANG_D_RECALL_MIN_MATCH",
-    "prior": "SGLANG_D_RECALL_PRIOR",
-    "read_only": "SGLANG_D_RECALL_READ_ONLY",
-    "min_free_gib": "SGLANG_D_RECALL_MIN_FREE_GIB",
-    "tokenizer_dir": "SGLANG_D_RECALL_TOKENIZER_DIR",
-    "model_name": "SGLANG_D_RECALL_MODEL_NAME",
-    "mia_sitecustomize": "SGLANG_D_RECALL_MIA_SITECUSTOMIZE",
-    "evict": "SGLANG_D_RECALL_EVICT",
-    "hot_frac": "SGLANG_D_RECALL_HOT_FRAC",
-    "dedup_run": "SGLANG_D_RECALL_DEDUP_RUN",
-    "heat_halflife": "SGLANG_D_RECALL_HEAT_HALFLIFE_IDS",
-    "heat_seen_weight": "SGLANG_D_RECALL_HEAT_SEEN_WEIGHT",
-    "promote_tokens": "SGLANG_D_RECALL_PROMOTE_TOKENS",
-    "index_density": "SGLANG_D_RECALL_INDEX_DENSITY",
-    "shared": "SGLANG_D_RECALL_SHARED",
-    "qhash": "SGLANG_D_RECALL_QHASH",
-}
-ENV_OLDER = {
-    "on": "DSV41_RECALL",
-    "dir": "DSV41_RECALL_DIR",
-    "gib": "DSV41_RECALL_GIB",
-    "backend": "RECALL_BACKEND",
-    "device": "RECALL_DEVICE",
-    "min_match": "DSV41_RECALL_MIN_MATCH",
-    "prior": "DSV41_RECALL_PRIOR",
-    "read_only": "DSV41_RECALL_READ_ONLY",
-    "min_free_gib": "DSV41_RECALL_MIN_FREE_GIB",
-    "tokenizer_dir": "DSV41_RECALL_TOKENIZER_DIR",
-    "model_name": "DSV41_RECALL_MODEL_NAME",
-    "mia_sitecustomize": "DSV41_RECALL_MIA_SITECUSTOMIZE",
-    "evict": "RECALL_EVICT",
-    "hot_frac": "RECALL_HOT_FRAC",
-    "dedup_run": "RECALL_DEDUP_RUN",
-    "heat_halflife": "RECALL_HEAT_HALFLIFE_IDS",
-    "heat_seen_weight": "RECALL_HEAT_SEEN_WEIGHT",
-    "promote_tokens": "RECALL_PROMOTE_TOKENS",
-    "index_density": "RECALL_INDEX_DENSITY",
-    "shared": "DSV41_RECALL_SHARED",
-    "qhash": "DSV41_RECALL_QHASH",
+    "on": "XTIER_RECALL",
+    "dir": "XTIER_RECALL_DIR",
+    "gib": "XTIER_RECALL_GIB",
+    "backend": "XTIER_RECALL_BACKEND",
+    "device": "XTIER_RECALL_DEVICE",
+    "min_match": "XTIER_RECALL_MIN_MATCH",
+    "prior": "XTIER_RECALL_PRIOR",
+    "read_only": "XTIER_RECALL_READ_ONLY",
+    "min_free_gib": "XTIER_RECALL_MIN_FREE_GIB",
+    "tokenizer_dir": "XTIER_RECALL_TOKENIZER_DIR",
+    "model_name": "XTIER_RECALL_MODEL_NAME",
+    "mia_sitecustomize": "XTIER_RECALL_MIA_SITECUSTOMIZE",
+    "evict": "XTIER_RECALL_EVICT",
+    "hot_frac": "XTIER_RECALL_HOT_FRAC",
+    "dedup_run": "XTIER_RECALL_DEDUP_RUN",
+    "heat_halflife": "XTIER_RECALL_HEAT_HALFLIFE_IDS",
+    "heat_seen_weight": "XTIER_RECALL_HEAT_SEEN_WEIGHT",
+    "promote_tokens": "XTIER_RECALL_PROMOTE_TOKENS",
+    "index_density": "XTIER_RECALL_INDEX_DENSITY",
+    "shared": "XTIER_RECALL_SHARED",
+    "qhash": "XTIER_RECALL_QHASH",
 }
 
 
-# fallbacks: RECALL_ACCEL_X -> SGLANG_D_RECALL_X -> VLLM_D_RECALL_X -> DSV41_RECALL_X / RECALL_X
-_VLLM_BY_NAME = {ENV_NEW[_k]: ENV_NEW[_k].replace("RECALL_ACCEL", "VLLM_D_RECALL", 1) for _k in ENV_NEW}
-_OLDER_BY_NAME = {}
-for _k in ENV_NEW:
-    _OLDER_BY_NAME[ENV_NEW[_k]] = ENV_OLDER[_k]
-    _OLDER_BY_NAME[ENV_OLD[_k]] = ENV_OLDER[_k]
-del _k
-
-
-def _env(new: str, old: str, default: str = "", environ=None) -> str:
-    """Read one environment variable: the new name wins, the old name is the fallback.
-
-    An empty or blank value counts as "not set", so the fallback and the default still apply.
-    """
+def _env(name: str, default: str = "", environ=None) -> str:
+    """Read one environment variable; an empty or blank value counts as unset."""
     env = os.environ if environ is None else environ
-    for name in (new, old, _VLLM_BY_NAME.get(new, ""), _OLDER_BY_NAME.get(new, ""),
-                 _OLDER_BY_NAME.get(old, "")):
-        if not name:
-            continue
-        v = env.get(name)
-        if v is None:
-            continue
-        v = str(v).strip()
-        if v:
-            return v
+    v = env.get(name)
+    if v is not None:
+        s = str(v).strip()
+        if s:
+            return s
     return default
 
 
@@ -262,8 +192,8 @@ def _parse_windows(raw) -> Tuple[int, ...]:
 
 
 # Shorter windows the lookup backs off to when the 16-id window misses: a reply that forked from a recorded one
-# is found again a few ids after the fork instead of 16. RECALL_ACCEL_WINDOWS=16 turns them off.
-SHORT_WINDOWS = _parse_windows(os.environ.get("RECALL_ACCEL_WINDOWS", "16,8,4"))
+# is found again a few ids after the fork instead of 16. XTIER_RECALL_WINDOWS=16 turns them off.
+SHORT_WINDOWS = _parse_windows(os.environ.get("XTIER_RECALL_WINDOWS", "16,8,4"))
 
 
 def _window_hashes_w(a: np.ndarray, w: int) -> np.ndarray:
@@ -406,7 +336,7 @@ class _DiskStore(_Store):
                 self.unlock()
             return
         if self.shared:
-            # another process holds the lock for good (a 3.5.x writer, or RECALL_ACCEL_SHARED=0 there): behave
+            # another process holds the lock for good (a 3.5.x writer, or XTIER_RECALL_SHARED=0 there): behave
             # like a 3.5.x second process (read-only) instead of waiting at every append
             self.shared = False
             self.writer = False
@@ -874,125 +804,13 @@ class _MemoryStore(_Store):
         return len(self._chunks) * self.chunk_ids * 4
 
 
-class _CudaStore(_Store):
-    """torch int32 tensors on a GPU device; the 16-gram index stays on the host."""
-
-    backend = "cuda"
-
-    def __init__(self, cap_ids: int = CHUNK_IDS, chunk_ids: int = CHUNK_IDS, device: str = DEFAULT_DEVICE) -> None:
-        super().__init__(cap_ids, chunk_ids)
-        try:
-            import torch  # noqa: F401
-        except ImportError as e:
-            raise RecallBackendError(
-                "the cuda backend needs torch (pip install 'recall-accel[torch]'): %r" % (e,))
-        self._torch = torch
-        if not torch.cuda.is_available():
-            raise RecallBackendError("the cuda backend needs a CUDA device, but torch.cuda.is_available() is False")
-        self.device = torch.device(device)
-        self._chunks: Dict[int, "torch.Tensor"] = {}
-        self._fill: Dict[int, int] = {}
-
-    def read(self, g0: int, g1: int) -> Optional[np.ndarray]:
-        if g0 < self.base_pos or g1 > self.end_pos or g0 > g1:
-            return None
-        C = self.chunk_ids
-        out = np.empty(g1 - g0, dtype=np.int64)
-        pos, w = g0, 0
-        while pos < g1:
-            seq = pos // C
-            o = pos - seq * C
-            buf = self._chunks.get(seq)
-            if buf is None:
-                return None
-            take = min(C - o, g1 - pos)
-            out[w:w + take] = buf[o:o + take].to("cpu").numpy().astype(np.int64)
-            pos += take
-            w += take
-        return out
-
-    def write(self, arr: np.ndarray) -> None:
-        torch = self._torch
-        a32 = np.ascontiguousarray(arr, dtype="<i4")
-        C = self.chunk_ids
-        off = 0
-        while off < a32.size:
-            seq = self.end_pos // C
-            o = self.end_pos - seq * C
-            if seq not in self._chunks:
-                self._chunks[seq] = torch.full((C,), SENTINEL, dtype=torch.int32, device=self.device)
-                self._fill[seq] = 0
-            take = min(C - o, int(a32.size) - off)
-            piece = torch.from_numpy(np.array(a32[off:off + take], dtype=np.int32))
-            self._chunks[seq][o:o + take] = piece.to(self.device, non_blocking=False)
-            self._fill[seq] = o + take
-            self.end_pos += take
-            off += take
-
-    def evict(self) -> int:
-        C = self.chunk_ids
-        evicted = 0
-        while self.end_pos - self.base_pos > self.cap_ids and len(self._chunks) > 1:
-            oldest = min(self._chunks)
-            self.base_pos = (oldest + 1) * C
-            self._chunks.pop(oldest, None)
-            self._fill.pop(oldest, None)
-            self._drop_range(oldest)
-            evicted += 1
-        return evicted
-
-    def clear(self) -> List[str]:
-        self.base_pos = 0
-        self.end_pos = 0
-        self._chunks.clear()
-        self._fill.clear()
-        self._ranges = []
-        return []
-
-    def restore(self, ids: np.ndarray, base_pos: int) -> None:
-        torch = self._torch
-        C = self.chunk_ids
-        arr = np.ascontiguousarray(ids, dtype="<i4")
-        self.base_pos = int(base_pos)
-        self.end_pos = int(base_pos) + int(arr.size)
-        seq = self.base_pos // C
-        o = self.base_pos - seq * C
-        pos = 0
-        while pos < arr.size:
-            if seq not in self._chunks:
-                self._chunks[seq] = torch.full((C,), SENTINEL, dtype=torch.int32, device=self.device)
-                self._fill[seq] = 0
-            take = min(C - o, int(arr.size) - pos)
-            piece = torch.from_numpy(np.array(arr[pos:pos + take], dtype=np.int32))
-            self._chunks[seq][o:o + take] = piece.to(self.device, non_blocking=False)
-            self._fill[seq] = o + take
-            pos += take
-            o += take
-            if o >= C:
-                o = 0
-                seq += 1
-
-    def chunk_count(self) -> int:
-        return len(self._chunks)
-
-    def mem_bytes(self) -> int:
-        return 0  # the ids live in device memory, not in host memory
-
-    def gpu_bytes(self) -> int:
-        return len(self._chunks) * self.chunk_ids * 4
-
-    def close(self) -> None:
-        self._chunks.clear()
-        self._fill.clear()
-
 
 # ----------------------------------------------------------------------------------------------- record
 class RecallRecord:
     """Append-only record of token ids plus a lossy in-memory 16-gram index (newest wins).
 
-    ``backend`` selects where the ids live: ``disk`` (chunk files), ``memory`` (numpy blocks in this
-    process) or ``cuda`` (torch tensors on a GPU device). Every backend answers add/lookup/continuation/
-    clear/stats the same way.
+    ``backend`` selects where the ids live: ``disk`` (chunk files) or ``memory`` (numpy blocks in this
+    process). Both backends answer add/lookup/continuation/clear/stats the same way.
     """
 
     def __init__(self, directory: Optional[str] = None, identity: Optional[dict] = None, gib: float = 1.0 / 16,
@@ -1003,8 +821,6 @@ class RecallRecord:
                  promote_tokens: Optional[float] = None, index_density: Optional[float] = None, environ=None,
                  shared: Optional[bool] = None):
         backend = str(backend or "disk").strip().lower()
-        if backend in ("gpu", "cuda"):
-            backend = "cuda"
         if backend not in BACKENDS:
             raise ValueError("unknown recall backend %r (use one of %s)" % (backend, ", ".join(BACKENDS)))
         self.backend = backend
@@ -1016,7 +832,7 @@ class RecallRecord:
         env = os.environ if environ is None else environ
 
         def _cfg(val, key, default):
-            return val if val is not None else _env(ENV_NEW[key], ENV_OLD[key], str(default), env)
+            return val if val is not None else _env(ENV_NEW[key], str(default), env)
 
         mode = str(_cfg(evict, "evict", "heat")).strip().lower()
         if mode not in EVICT_MODES:
@@ -1038,7 +854,7 @@ class RecallRecord:
                                                                    DEFAULT_INDEX_DENSITY))))
         self.min_free_bytes = float(min_free_gib) * (1 << 30)
         # shared disk record (3.6.0, default on): every process sharing the directory appends and sees the others;
-        # off (RECALL_ACCEL_SHARED=0 / shared=False) is the 3.5.x single writer
+        # off (XTIER_RECALL_SHARED=0 / shared=False) is the 3.5.x single writer
         if shared is None:
             shared = str(_cfg(None, "shared", "1")).strip().lower() in _TRUE
         self._shared_req = bool(shared)
@@ -1073,7 +889,7 @@ class RecallRecord:
         self.store = self._make_store(directory, device)
         self.dir = getattr(self.store, "dir", None)
         if self.dir is None and directory:
-            # memory / cuda keep no ids on disk; the directory only holds control files
+            # memory keeps no ids on disk; the directory only holds control files
             # (paused, clear.request, stats.json) so the same operating scripts work for every backend
             self.dir = os.path.abspath(os.path.expanduser(str(directory)))
             try:
@@ -1090,16 +906,14 @@ class RecallRecord:
             self._index_range(g0, g1)
 
     # -- setup -------------------------------------------------------------------------------------
-    def _make_store(self, directory: Optional[str], device: Optional[str]) -> _Store:
+    def _make_store(self, directory: Optional[str], device: Optional[str] = None) -> _Store:
         if self.backend == "disk":
             if directory is None:
                 raise ValueError("the disk backend needs a directory")
             return _DiskStore(directory, self.identity, read_only=self.read_only,
                               min_free_bytes=self.min_free_bytes, cap_ids=self.cold_cap_ids,
                               chunk_ids=self.chunk_ids, shared=self._shared_req)
-        if self.backend == "memory":
-            return _MemoryStore(cap_ids=self.cold_cap_ids, chunk_ids=self.chunk_ids)
-        return _CudaStore(cap_ids=self.cold_cap_ids, chunk_ids=self.chunk_ids, device=device or DEFAULT_DEVICE)
+        return _MemoryStore(cap_ids=self.cold_cap_ids, chunk_ids=self.chunk_ids)
 
     @property
     def state(self) -> str:
@@ -1777,7 +1591,7 @@ class RecallRecord:
 
     def stats(self) -> dict:
         return {
-            "dir": self.dir if self.dir is not None else ("memory" if self.backend == "memory" else "cuda"),
+            "dir": self.dir if self.dir is not None else "memory",
             "backend": self.backend,
             "state": self.state,
             "writer": self.writer,
@@ -1817,7 +1631,7 @@ class RecallRecord:
         with self._wlock:
             self.store.close()
 
-    # -- snapshots (memory / cuda backends) -------------------------------------------------------
+    # -- snapshots -------------------------------------------------------
     def save(self, path: str) -> str:
         """Write a npz snapshot (token ids + identity) of the record to ``path``."""
         ids = self._export_ids()
@@ -1891,8 +1705,6 @@ class RecallRecord:
              dedup_run: Optional[int] = None, index_density: Optional[float] = None) -> "RecallRecord":
         """Restore a record from a npz snapshot written by :meth:`save` (heat mode also restores the hot zone)."""
         backend = str(backend or "memory").strip().lower()
-        if backend in ("gpu", "cuda"):
-            backend = "cuda"
         if backend not in BACKENDS:
             raise ValueError("unknown recall backend %r" % (backend,))
         with np.load(str(path), allow_pickle=False) as z:
@@ -2340,7 +2152,7 @@ class RecallEngine:
         self.last_clear = ""
         self._last_tick = 0.0
         if qhash is None:
-            qhash = _env(ENV_NEW["qhash"], ENV_OLD["qhash"], "1", environ).strip().lower() in _TRUE
+            qhash = _env(ENV_NEW["qhash"], "1", environ).strip().lower() in _TRUE
         self._qs: Optional[_QStore] = None
         if qhash:
             self._qs = _QStore(record.dir if getattr(record, "backend", "") == "disk" else None,
@@ -2768,7 +2580,7 @@ class RecallEngine:
                        k: int = 4) -> Optional[Proposal]:
         """``propose`` over every distinct candidate (:meth:`candidates`) instead of the newest record hit alone: the
         best expected landing wins (ties: the stream's own context, then the longer match). With one record candidate
-        it is ``propose`` exactly: same gate, probe schedule and accounting (chain-only heads under YEE_TREE)."""
+        it is ``propose`` exactly: same gate, probe schedule and accounting (chain-only heads under XTIER_RECALL_TREE)."""
         st = self._streams.get(rid)
         min_req = self.suffix_min if self.suffix_min > 0 else WINDOW
         if st is None or st.n < min(WINDOW, min_req):
@@ -2912,39 +2724,27 @@ def get_engine() -> Optional[RecallEngine]:
 
 
 def engine_from_env(gamma: int, identity: dict, environ=None) -> Optional[RecallEngine]:
-    """Process singleton configured by RECALL_ACCEL* variables (SGLANG_D_RECALL*, VLLM_D_RECALL*, then DSV41_RECALL* as fallback);
-    None when Recall is off."""
+    """Process singleton configured by XTIER_RECALL* variables; None when Recall is off."""
     global _ENGINE
     env = os.environ if environ is None else environ
     with _ENGINE_LOCK:
         if _ENGINE is not None:
             return _ENGINE
-        if _env(ENV_NEW["on"], ENV_OLD["on"], "0", env).strip().lower() not in _TRUE:
+        if _env(ENV_NEW["on"], "1", env).strip().lower() not in _TRUE:
             return None
         digest = str(identity.get("tokenizer_digest") or "unknown")
-        directory = _env(ENV_NEW["dir"], ENV_OLD["dir"], "", env) or os.path.join(
-            os.path.expanduser("~/.cache/recall_accel"), digest[:16])
-        backend = _env(ENV_NEW["backend"], ENV_OLD["backend"], "disk", env).strip().lower()
-        device = _env(ENV_NEW["device"], ENV_OLD["device"], "", env) or None
-        gib = float(_env(ENV_NEW["gib"], ENV_OLD["gib"], "0.0625", env))
-        read_only = _env(ENV_NEW["read_only"], ENV_OLD["read_only"], "0", env).strip().lower() in _TRUE
-        min_free_gib = float(_env(ENV_NEW["min_free_gib"], ENV_OLD["min_free_gib"], "4", env))
-        if backend in ("gpu", "cuda"):
-            try:
-                rec = RecallRecord(directory, identity, gib=gib, read_only=read_only,
-                                   min_free_gib=min_free_gib, backend="cuda", device=device, environ=env)
-            except Exception as e:  # noqa: BLE001
-                print("[recall] cuda backend unavailable (%r); falling back to the memory backend" % (e,), flush=True)
-                rec = RecallRecord(directory, identity, gib=gib, read_only=read_only,
-                                   min_free_gib=min_free_gib, backend="memory", environ=env)
-        elif backend == "memory":
-            rec = RecallRecord(directory, identity, gib=gib, read_only=read_only,
-                               min_free_gib=min_free_gib, backend="memory", environ=env)
-        else:
-            rec = RecallRecord(directory, identity, gib=gib, read_only=read_only,
-                               min_free_gib=min_free_gib, backend="disk", environ=env)
+        raw_dir = _env(ENV_NEW["dir"], "", env)
+        backend = _env(ENV_NEW["backend"], "disk" if raw_dir else "memory", env).strip().lower()
+        directory = raw_dir or (
+            os.path.join(os.path.expanduser("~/.cache/xtier_recall"), digest[:16]) if backend == "disk" else None
+        )
+        gib = float(_env(ENV_NEW["gib"], "0.0625", env))
+        read_only = _env(ENV_NEW["read_only"], "0", env).strip().lower() in _TRUE
+        min_free_gib = float(_env(ENV_NEW["min_free_gib"], "4", env))
+        rec = RecallRecord(directory, identity, gib=gib, read_only=read_only,
+                           min_free_gib=min_free_gib, backend=backend, environ=env)
         _ENGINE = RecallEngine(
             rec, gamma,
-            min_match=int(_env(ENV_NEW["min_match"], ENV_OLD["min_match"], str(WINDOW), env)),
-            prior_frac=float(_env(ENV_NEW["prior"], ENV_OLD["prior"], "0.8", env)), environ=env)
+            min_match=int(_env(ENV_NEW["min_match"], str(WINDOW), env)),
+            prior_frac=float(_env(ENV_NEW["prior"], "0.8", env)), environ=env)
         return _ENGINE

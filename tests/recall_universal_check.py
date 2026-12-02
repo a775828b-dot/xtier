@@ -2,7 +2,7 @@
 
 Covers:
   1. CPU _OwnSuffixIndex (4..15-gram immediate prompt/output indexing) + RecallEngine.propose_after()
-     non-mutating chaining + build_plan() multi-hop + XTIER_RECALL_SUFFIX_MIN=0 disable + ds41 shims.
+     non-mutating chaining + build_plan() multi-hop + XTIER_RECALL_SUFFIX_MIN=0 disable + disk opt-in.
   2. GPU GpuSuffixPool + _suffix_propose_after_kernel:
        - self-clobber avoidance (latest tail does not clobber earlier match in HT_POS),
        - incremental decode append,
@@ -78,7 +78,7 @@ def _reset_runtime():
 
 def test_cpu_suffix_and_propose_after():
     os.environ["XTIER_RECALL"] = "1"
-    os.environ["RECALL_ACCEL_BACKEND"] = "memory"
+    os.environ["XTIER_RECALL_BACKEND"] = "memory"
     os.environ["XTIER_RECALL_SUFFIX_MIN"] = "4"
     os.environ["XTIER_RECALL_CHAIN"] = "1"
 
@@ -162,17 +162,22 @@ def test_cpu_suffix_and_propose_after():
     eng_off.begin_stream("r_off", prompt)
     assert eng_off.propose("r_off", n=5) is None
 
-    # 1e. Backward-compat shims in xtier.packs.deepseek_v4.recall.
-    from xtier.packs.deepseek_v4 import recall as ds_recall
-    from xtier.packs.deepseek_v4.recall import core as ds_core
-    from xtier.packs.deepseek_v4.recall import dspark as ds_dspark
-    from xtier.packs.deepseek_v4.recall import tree as ds_tree
+    # 1d-ii. Default backend is memory; setting XTIER_RECALL_DIR switches engine_from_env to disk.
+    import tempfile
+    recall_core._ENGINE = None
+    eng_mem = recall_core.engine_from_env(5, ident, environ={"XTIER_RECALL": "1"})
+    assert eng_mem is not None and eng_mem.record.backend == "memory" and eng_mem.record.dir is None
+    recall_core._ENGINE = None
+    with tempfile.TemporaryDirectory() as tmpd:
+        eng_dsk = recall_core.engine_from_env(5, ident, environ={"XTIER_RECALL": "1", "XTIER_RECALL_DIR": tmpd})
+        assert eng_dsk is not None and eng_dsk.record.backend == "disk"
+        eng_dsk.record.add(list(range(10, 42)))
+        hit = eng_dsk.record.lookup(list(range(10, 26)))
+        assert hit is not None and eng_dsk.record.continuation(hit[0], 4).tolist() == [26, 27, 28, 29]
+        eng_dsk.close()
+    recall_core._ENGINE = None
 
-    assert ds_recall.install is recall.install
-    assert ds_core.RecallEngine is recall_core.RecallEngine
-    assert ds_dspark.build_plan is runtime.build_plan
-    assert hasattr(ds_tree, "propose")
-    print("[PASS] 1. CPU _OwnSuffixIndex + propose_after + multi-hop + shims")
+    print("[PASS] 1. CPU _OwnSuffixIndex + propose_after + multi-hop + disk opt-in")
 
 
 def test_gpu_suffix_pool_and_kernels():
@@ -350,7 +355,7 @@ def test_dspark_adapter():
     dev = torch.device("cuda")
     _reset_runtime()
     os.environ["XTIER_RECALL"] = "1"
-    os.environ["RECALL_ACCEL_BACKEND"] = "memory"
+    os.environ["XTIER_RECALL_BACKEND"] = "memory"
     os.environ.pop("XTIER_RECALL_SUFFIX_MIN", None)  # test production default (CPU=8, GPU=6 greedy / 8 non-greedy)
     os.environ["XTIER_RECALL_CHAIN"] = "1"
 
@@ -425,7 +430,7 @@ def test_eagle_adapter_and_truncate():
     dev = torch.device("cuda")
     _reset_runtime()
     os.environ["XTIER_RECALL"] = "1"
-    os.environ["RECALL_ACCEL_BACKEND"] = "memory"
+    os.environ["XTIER_RECALL_BACKEND"] = "memory"
     os.environ.pop("XTIER_RECALL_SUFFIX_MIN", None)
     os.environ["XTIER_RECALL_CHAIN"] = "1"
 
@@ -532,7 +537,7 @@ def test_dfly_adapter_inside_cuda_graph():
     dev = torch.device("cuda")
     _reset_runtime()
     os.environ["XTIER_RECALL"] = "1"
-    os.environ["RECALL_ACCEL_BACKEND"] = "memory"
+    os.environ["XTIER_RECALL_BACKEND"] = "memory"
     os.environ.pop("XTIER_RECALL_SUFFIX_MIN", None)
     os.environ["XTIER_RECALL_CHAIN"] = "1"
 
@@ -668,7 +673,6 @@ def test_install_idempotency_and_cleanup():
         AROUND = "AROUND"
 
     os.environ["XTIER_RECALL"] = "1"
-    os.environ["RECALL_ACCEL"] = "1"
     reg = _FakeReg()
     recall.install(reg, _FakeHookType)
     n1 = len(calls)
@@ -685,11 +689,9 @@ def test_install_idempotency_and_cleanup():
             calls2.append((target, htype))
 
     os.environ["XTIER_RECALL"] = "0"
-    os.environ["RECALL_ACCEL"] = "0"
     recall.install(_FakeReg2(), _FakeHookType)
     assert len(calls2) == 2, f"Expected only 2 dynamic gamma hooks with XTIER_RECALL=0, got {calls2}"
     os.environ["XTIER_RECALL"] = "1"
-    os.environ["RECALL_ACCEL"] = "1"
 
     # after_step releases finished stream from both engine and gpu_pool
     eng = runtime._state["engine"]

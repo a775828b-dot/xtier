@@ -27,8 +27,8 @@ Multi-GPU / Attention-DP + TP porting checklist:
 - Keep ``_PREWARM_MIN_ROWS >= 64`` (or >= max graph batch rows per DP rank) and keep the ``_LOGITS`` capacity +
   ``is_current_stream_capturing()`` guards in ``_decode_ws_ready`` / ``_decode_logits`` so lazy graph captures
   cannot leak graph-pool allocations into global decode scratch.
-- Disable any legacy paged indexer hook (e.g. ``XTIER_DS_PAGED_INDEXER=0`` or remove ``paged_indexer.py`` from
-  ``install()``) and clear stale ``~/.triton/cache`` entries from older revisions.
+- Remove any legacy ``paged_indexer.py`` hook from ``install()`` and clear stale ``~/.triton/cache`` entries from
+  older revisions.
 """
 
 from __future__ import annotations

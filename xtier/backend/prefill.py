@@ -17,9 +17,9 @@ import weakref
 import torch
 import triton as tr
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
 
 from xtier.arch import e4m3_f32
+from xtier.backend.kernels import gated_act
 
 
 class Pointer:
@@ -99,19 +99,7 @@ def _gate(X, W, S, G, ORDER, TILE_E, TILE_START, TILE_END, MID, E0, R0,
         up = tl.dot(x, w1, up)
     gate *= tl.load(G + e * 2)
     up *= tl.load(G + e * 2 + 1)
-    if LIMIT > 0:
-        # Clamped SwiGLU (DeepSeek V4): up to [-L,L], gate to (-inf,L].
-        up = tl.minimum(tl.maximum(up, -LIMIT), LIMIT)
-        gate = tl.minimum(gate, LIMIT)
-    if GATE_CAP > 0.0 or UP_CAP > 0.0:   # Soft-capped SiTU (Inkling-2)
-        sig = 1.0 / (1.0 + tl.exp(-gate))
-        gc = GATE_CAP * libdevice.tanh(gate / GATE_CAP) if GATE_CAP > 0.0 else gate
-        uc = UP_CAP * libdevice.tanh(up / UP_CAP) if UP_CAP > 0.0 else up
-        value = gc * sig * uc
-    elif ALPHA != 1.0 or BETA != 0.0:   # GPT-OSS SwiGLU (MiniMax M3)
-        value = gate / (1. + tl.exp(-ALPHA * gate)) * (up + BETA)
-    else:
-        value = gate / (1. + tl.exp(-gate)) * up
+    value = gated_act(gate, up, LIMIT, ALPHA, BETA, GATE_CAP, UP_CAP)
     tl.store(MID + (r - R0)[:, None] * INT + n[None, :], value, (r < end)[:, None])
 
 
@@ -388,18 +376,7 @@ def _mxfp8_act_bf16(MID13, MID, I: tl.constexpr, B: tl.constexpr,
     base = row * (2 * I)
     gate = tl.load(MID13 + base + c, mask=cm, other=0.0).to(tl.float32)
     up = tl.load(MID13 + base + I + c, mask=cm, other=0.0).to(tl.float32)
-    if LIMIT > 0:
-        up = tl.minimum(tl.maximum(up, -LIMIT), LIMIT)
-        gate = tl.minimum(gate, LIMIT)
-    if GATE_CAP > 0.0 or UP_CAP > 0.0:
-        sig = 1.0 / (1.0 + tl.exp(-gate))
-        gc = GATE_CAP * libdevice.tanh(gate / GATE_CAP) if GATE_CAP > 0.0 else gate
-        uc = UP_CAP * libdevice.tanh(up / UP_CAP) if UP_CAP > 0.0 else up
-        val = gc * sig * uc
-    elif ALPHA != 1.0 or BETA != 0.0:
-        val = gate / (1.0 + tl.exp(-ALPHA * gate)) * (up + BETA)
-    else:
-        val = gate / (1.0 + tl.exp(-gate)) * up
+    val = gated_act(gate, up, LIMIT, ALPHA, BETA, GATE_CAP, UP_CAP)
     tl.store(MID + row * I + c, val.to(tl.bfloat16), mask=cm)
 
 

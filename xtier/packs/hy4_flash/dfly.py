@@ -151,7 +151,7 @@ def _dfly_conf_caps_kernel(
 
 def _prepare_fp8_draft(dfly) -> None:
     from xtier.arch import HW_FP8
-    from xtier.packs.glm5_next import fp8_weights
+    from xtier.packs import _fp8_weights as fp8_weights
 
     if (
         HW_FP8

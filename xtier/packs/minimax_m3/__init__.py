@@ -43,7 +43,6 @@ INVOKE_OVERRIDE = 'sglang.srt.arg_groups.model_override_base._invoke_provider'
 MOE_SCHEME = 'sglang.srt.layers.quantization.minimax_m3_nvfp4.MiniMaxM3Nvfp4MoE'
 SPARSE = 'sglang.srt.layers.attention.minimax_sparse_backend.MiniMaxSparseAttnBackend'
 DSPARK_DRAFT = 'sglang.srt.models.dspark.DSparkDraftMixin'
-DRAFT_PROJECT = 'sglang.srt.models.dspark.project_through_lm_head'
 KV_POOL = 'sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._build_minimax_sparse_kv_pool'
 KV_CELL = 'sglang.srt.model_executor.pool_configurator.DefaultPoolConfigurator._compute_cell_size'
 OVERRIDES = '_minimax_m3_overrides'
@@ -184,12 +183,9 @@ def install(registry, hook_type):
         registry.register(KV_POOL, _kv_pool, hook_type.AROUND)
         fp4.install(registry, hook_type)
     if os.environ.get('XTIER_DRAFT_LMHEAD_FP8', '1') != '0':
-        from xtier import packs
-        from xtier.packs import deepseek_v4
+        from xtier.packs.speculative import draft_lmhead_fp8
 
-        registry.register(f'{DSPARK_DRAFT}.attach_shared_modules', deepseek_v4._attach_shared, hook_type.AFTER)
-        if 'deepseek_v4' not in packs.selected():   # otherwise that pack already hooks the projection
-            registry.register(DRAFT_PROJECT, deepseek_v4._draft_project, hook_type.AROUND)
+        draft_lmhead_fp8.install(registry, hook_type, DSPARK_DRAFT)
 
 
 def install_serving(registry, hook_type):

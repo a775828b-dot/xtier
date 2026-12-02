@@ -29,7 +29,7 @@ from typing import Optional
 import numpy as np
 
 from . import tree as _tree
-from .core import ENV_NEW, ENV_OLD, _env
+from .core import ENV_NEW, _env
 
 logger = logging.getLogger(__name__)
 
@@ -59,35 +59,12 @@ _counts = collections.Counter()
 _installed_registries: set[int] = set()
 
 
-def _sync_xtier_env() -> None:
-    """Map XTIER_RECALL* / YEE_RECALL* environment aliases into RECALL_ACCEL* if unset."""
-    on = os.environ.get("XTIER_RECALL") or os.environ.get("YEE_RECALL")
-    if on is not None and not os.environ.get("RECALL_ACCEL"):
-        os.environ["RECALL_ACCEL"] = on
-    mapping = {
-        "XTIER_RECALL_DIR": "RECALL_ACCEL_DIR",
-        "XTIER_RECALL_BACKEND": "RECALL_ACCEL_BACKEND",
-        "XTIER_RECALL_GIB": "RECALL_ACCEL_GIB",
-        "XTIER_RECALL_MIN_MATCH": "RECALL_ACCEL_MIN_MATCH",
-        "XTIER_RECALL_PRIOR": "RECALL_ACCEL_PRIOR",
-        "XTIER_RECALL_QHASH": "RECALL_ACCEL_QHASH",
-        "XTIER_RECALL_NONGREEDY": "RECALL_ACCEL_NONGREEDY",
-    }
-    for src, dst in mapping.items():
-        val = os.environ.get(src)
-        if val is not None and not os.environ.get(dst):
-            os.environ[dst] = val
-    if not os.environ.get("RECALL_ACCEL_BACKEND") and not os.environ.get("RECALL_ACCEL_DIR"):
-        os.environ["RECALL_ACCEL_BACKEND"] = "memory"
-
-
 def enabled() -> bool:
-    _sync_xtier_env()
-    return _env(ENV_NEW["on"], ENV_OLD["on"], "1").strip().lower() in _TRUE
+    return _env(ENV_NEW["on"], "1").strip().lower() in _TRUE
 
 
 def nongreedy_enabled() -> bool:
-    return str(os.environ.get("RECALL_ACCEL_NONGREEDY", "1")).strip().lower() not in _FALSE
+    return str(os.environ.get("XTIER_RECALL_NONGREEDY", "1")).strip().lower() not in _FALSE
 
 
 def chain_enabled() -> bool:
@@ -117,7 +94,7 @@ def chain_conf_min() -> float:
 
 
 def budget_hook_enabled() -> bool:
-    val = os.environ.get("XTIER_RECALL_BUDGET") or os.environ.get("YEE_RECALL_BUDGET", "1")
+    val = os.environ.get("XTIER_RECALL_BUDGET", "1")
     return str(val).strip().lower() in _TRUE
 
 
@@ -304,7 +281,7 @@ def _digest_from_dir(d: str):
 
 
 def _resolve_tokenizer_dir() -> str:
-    d = _env(ENV_NEW["tokenizer_dir"], ENV_OLD["tokenizer_dir"], "")
+    d = _env(ENV_NEW["tokenizer_dir"], "")
     if d:
         return d
     if os.environ.get("XTIER_ENGRAM_MODEL"):
@@ -325,7 +302,7 @@ def _identity() -> dict:
     return {
         "tokenizer_digest": digest or f"{default_model}-placeholder",
         "vocab_size": vocab,
-        "model": _env(ENV_NEW["model_name"], ENV_OLD["model_name"], default_model),
+        "model": _env(ENV_NEW["model_name"], default_model),
     }
 
 
@@ -334,7 +311,6 @@ def _get_engine(gamma: int):
     if eng is not None or _state["engine_failed"]:
         return eng
     try:
-        _sync_xtier_env()
         from .core import engine_from_env
 
         eng = engine_from_env(max(1, int(gamma)), _identity())
@@ -998,7 +974,7 @@ def install(registry, hook_type) -> None:
     )
     logger.info(
         "xtier recall: universal hooks registered (backend=%s, chain=%s, budget=%s)",
-        os.environ.get("RECALL_ACCEL_BACKEND", "memory"),
+        os.environ.get("XTIER_RECALL_BACKEND") or ("disk" if os.environ.get("XTIER_RECALL_DIR") else "memory"),
         chain_enabled(),
         budget_hook_enabled(),
     )

@@ -15,46 +15,9 @@ import os
 import torch
 
 logger = logging.getLogger(__name__)
-FP8_MAX = float(torch.finfo(torch.float8_e4m3fn).max)
 MTP_MODEL = 'sglang.srt.models.inkling2_mtp.Inkling2ForConditionalGenerationMTP'
 MTP_HEAD = 'sglang.srt.models.inkling2_mtp.Inkling2MTPHead'
-DRAFT_PROJECT = 'sglang.srt.models.dspark.project_through_lm_head'
 DSPARK_WORKER = 'sglang.srt.speculative.dspark_components.dspark_worker_v2.DSparkWorkerV2'
-
-
-def _quantize_lm_head(lm_head):
-    weight = lm_head.weight.data
-    n, k = weight.shape
-    qweight = torch.empty((n, k), dtype=torch.float8_e4m3fn, device=weight.device)
-    scale = torch.empty((n, 1), dtype=torch.float32, device=weight.device)
-    for start in range(0, n, 8192):
-        rows = weight[start:start + 8192].float()
-        sc = rows.abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / FP8_MAX
-        qweight[start:start + 8192] = (rows / sc).to(torch.float8_e4m3fn)
-        scale[start:start + 8192] = sc
-    lm_head._xtier_draft_fp8 = (qweight, scale.t().contiguous())
-    logger.info('xtier: Inkling2 DSpark draft LM head FP8 copy %s (%.2f GiB)',
-                tuple(qweight.shape), qweight.numel() / 2**30)
-
-
-def _attach_shared(result, self, *args, **kwargs):
-    head = getattr(self, 'lm_head', None)
-    if (head is not None and getattr(head, 'weight', None) is not None and head.weight.dtype == torch.bfloat16
-            and head.weight.dim() == 2 and getattr(head, '_xtier_draft_fp8', None) is None):
-        _quantize_lm_head(head)
-    return result
-
-
-def _draft_project(original, hidden, lm_head):
-    packed = getattr(lm_head, '_xtier_draft_fp8', None)
-    if packed is None:
-        return original(hidden, lm_head)
-    qweight, scale = packed
-    x = hidden.reshape(-1, hidden.shape[-1]).float()
-    sx = x.abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / FP8_MAX
-    out = torch._scaled_mm((x / sx).to(torch.float8_e4m3fn), qweight.t(), scale_a=sx, scale_b=scale,
-                           out_dtype=torch.bfloat16)
-    return out.view(*hidden.shape[:-1], qweight.shape[0])
 
 
 def _markov_step_bias(original, self, prev_tokens, *, hidden_states, state):
@@ -110,9 +73,7 @@ def _observe_acceptance(original, self, *, features, accept, layout):
     if layout is None:
         from xtier.packs.speculative import dspark_truncate
 
-        caps = dspark_truncate._state.get('caps')
-        if caps is not None:
-            layout = dspark_truncate._Cutoff(caps[:features.shape[0]])
+        layout = dspark_truncate.cutoff_layout(features.shape[0])
     return original(self, features=features, accept=accept, layout=layout)
 
 
@@ -134,8 +95,8 @@ def _mix_norm(original, self, targets, row, norm):
 def install(registry, hook_type):
     registry.register(f'{MTP_MODEL}._mix_norm', _mix_norm, hook_type.AROUND)
     if os.environ.get('XTIER_DRAFT_LMHEAD_FP8', '1') != '0' and torch.cuda.get_device_capability() >= (8, 9):
-        registry.register(f'{MTP_MODEL}.attach_shared_modules', _attach_shared, hook_type.AFTER)
-        registry.register(DRAFT_PROJECT, _draft_project, hook_type.AROUND)
+        from xtier.packs.speculative import draft_lmhead_fp8
+        draft_lmhead_fp8.install(registry, hook_type, MTP_MODEL)
     if os.environ.get('XTIER_INKLING2_MARKOV_PAD2', '1') != '0' and torch.cuda.get_device_capability()[0] == 12:
         registry.register(f'{MTP_HEAD}.step_bias', _markov_step_bias, hook_type.AROUND)
     if float(os.environ.get('XTIER_DSPARK_TRUNCATE', '0')) > 0:
