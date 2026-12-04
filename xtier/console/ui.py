@@ -337,10 +337,12 @@ JS = r"""
       const out = await res.json().catch(() => ({ok: false, error: '接口返回非 JSON'}));
       if (!res.ok || !out.ok) throw new Error(out.error || `HTTP ${res.status}`);
       msg(`已开始：${out.label}。后台启动中，可以关闭页面。`, 'ok');
+      $('xt-abort').disabled = false;
       watchJob(out.job);
+      poll();
     } catch (err) {
       msg('启动未提交：' + (err.message || err), 'err');
-      busy = false; $('xt-engage').disabled = false;
+      busy = false; render(live);
     }
   });
 
@@ -351,6 +353,7 @@ JS = r"""
       try { st = await (await fetch(url(API.job), {cache: 'no-store'})).json(); } catch (err) { continue; }
       if (st.id !== job) break;
       if (st.state === 'running') continue;
+      if (st.state === 'cancelled') break;
       if (st.state === 'done') msg(st.message || '已就绪', 'ok'); else msg('启动未完成：' + (st.error || '未知错误'), 'err');
       break;
     }
@@ -416,7 +419,7 @@ JS = r"""
     }
     $('xt-log').innerHTML = (s.tail || []).map(l => `<div>${esc(l)}</div>`).join('') || '<div>— 等待指令 —</div>';
     const runningHere = s.state === 'loading' || s.state === 'online';
-    $('xt-abort').disabled = !runningHere;
+    $('xt-abort').disabled = !(runningHere || busy);
     $('xt-engage').disabled = busy || s.state === 'loading';
     $('xt-engage').textContent = runningHere && s.model === model ? '重启 · 应用参数' : '启动 · ENGAGE';
     paintTabs();
@@ -430,6 +433,7 @@ JS = r"""
       if (res.ok) render(await res.json());
     } catch (err) { /* keep the last picture */ }
     const fast = live.state === 'loading' || live.state === 'online' || busy;
+    clearTimeout(timer);
     timer = setTimeout(poll, document.hidden ? 15000 : (fast ? 2000 : 8000));
   }
   document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
@@ -437,6 +441,13 @@ JS = r"""
   paintTabs(); renderOptions();
   if (data.status) render(data.status);
   poll();
+  fetch(url(API.job), {cache: 'no-store'}).then(r => r.ok ? r.json() : null).then(st => {
+    if (!busy && st && st.state === 'running') {
+      busy = true; $('xt-engage').disabled = true; $('xt-abort').disabled = false;
+      msg(st.label ? `后台启动中：${st.label}。` : '后台启动中。');
+      watchJob(st.id); poll();
+    }
+  }).catch(() => {});
 })();
 """
 
