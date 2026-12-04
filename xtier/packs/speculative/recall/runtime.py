@@ -471,6 +471,42 @@ def _plan_on_rank0(batch, bs: int, gamma: int):
     return arr, any_plan, width
 
 
+def _sync_recall_hot(group, rank0: bool, bs: int) -> None:
+    """Broadcast rank 0's recall_hot pool indices across TP ranks via cpu_group (fail-closed if unavailable)."""
+    if not budget_hook_enabled() or bs <= 0:
+        _state["recall_hot"] = frozenset()
+        return
+    cpu_group = getattr(group, "cpu_group", None)
+    if cpu_group is None:
+        _state["recall_hot"] = frozenset()
+        _counts["budget_tp_unsynced"] += 1
+        if _counts["budget_tp_unsynced"] == 1:
+            logger.warning("xtier recall: TP group lacks cpu_group; disabling Recall confidence budget override")
+        return
+
+    import torch
+    import torch.distributed as dist
+
+    buf = torch.zeros(1 + bs, dtype=torch.int64)
+    if rank0:
+        hot = sorted(_state["recall_hot"])[:bs]
+        buf[0] = len(hot)
+        for idx, pool_id in enumerate(hot):
+            buf[1 + idx] = int(pool_id)
+    ranks = getattr(group, "ranks", None)
+    src = int(ranks[0]) if ranks else 0
+    try:
+        dist.broadcast(buf, src=src, group=cpu_group)
+    except Exception as e:
+        _state["recall_hot"] = frozenset()
+        _counts["budget_sync_errors"] += 1
+        if _counts["budget_sync_errors"] <= 3:
+            logger.warning("xtier recall: cpu_group broadcast failed (disabling Recall budget override): %r", e)
+        return
+    n_hot = int(buf[0].item())
+    _state["recall_hot"] = frozenset(int(x) for x in buf[1 : 1 + n_hot].tolist()) if 0 < n_hot <= bs else frozenset()
+
+
 def _is_all_greedy(si, default: bool = True) -> bool:
     if si is None:
         return default
@@ -507,7 +543,6 @@ def _participates_dspark(kw, out) -> bool:
 
 def _on_dspark_propose(worker, kw, out) -> None:
     import torch
-    from .gpu_suffix import onehot_masked
 
     batch = kw["batch"]
     bs = int(kw["bs"])
@@ -520,6 +555,8 @@ def _on_dspark_propose(worker, kw, out) -> None:
     any_plan = False
     if rank0:
         arr, any_plan, width = _plan_on_rank0(batch, bs, gamma)
+    if world_size > 1:
+        _sync_recall_hot(group, rank0, bs)
 
     si = kw.get("sampling_info")
     is_greedy = _is_all_greedy(si, True)
@@ -588,6 +625,8 @@ def _on_dspark_propose(worker, kw, out) -> None:
             verify_ids[:bs, 1 : 1 + gamma].copy_(dt.to(verify_ids.dtype))
 
     if not is_greedy:
+        from .gpu_suffix import onehot_masked
+
         onehot_masked(getattr(out.draft_block, "corrected_logits", None), overwrite, dt, is_probs=False)
 
 
@@ -897,6 +936,10 @@ def _around_compute_budget(original, self, *args, **kwargs):
     _counts["budget_calls"] += 1
     hot = _state["recall_hot"]
     if hot and budget_hook_enabled() and not args and "confidence" in kwargs and "req_pool_indices_cpu" in kwargs:
+        group, world_size, _ = _tp_info()
+        if world_size > 1 and getattr(group, "cpu_group", None) is None:
+            _counts["budget_tp_unsynced"] += 1
+            return original(self, *args, **kwargs)
         conf, n = recall_aware_confidence(kwargs["confidence"], kwargs["req_pool_indices_cpu"], hot)
         if n:
             _counts["budget_hot_rows"] += n

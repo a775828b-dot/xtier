@@ -17,6 +17,7 @@ Covers:
        - anchor Recall hit + GPU propose_after partial-tail hit + miss,
        - dynamic greedy (min_match=4) -> non-greedy (min_match=5) switch via static GPU _recall_cfg without recapture.
   6. Idempotent install(), XTIER_RECALL=0 opt-out, and after_step() resource release.
+  7. TP>1 (world_size=2) recall_hot sync over cpu_group, fail-closed without cpu_group/on sync error, and TP=1 unchanged.
 
 Usage:
     python tests/recall_universal_check.py
@@ -35,9 +36,17 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from xtier.packs.speculative import recall, truncate  # noqa: E402
+from xtier.packs.speculative import recall  # noqa: E402
 from xtier.packs.speculative.recall import core as recall_core  # noqa: E402
-from xtier.packs.speculative.recall import gpu_suffix, runtime  # noqa: E402
+from xtier.packs.speculative.recall import runtime  # noqa: E402
+
+try:
+    from xtier.packs.speculative import truncate  # noqa: E402
+    from xtier.packs.speculative.recall import gpu_suffix  # noqa: E402
+except ModuleNotFoundError:
+    if torch.cuda.is_available():
+        raise
+    truncate = gpu_suffix = None
 
 
 class _FakeReq:
@@ -703,6 +712,252 @@ def test_install_idempotency_and_cleanup():
     print("[PASS] 6. Idempotent install(), XTIER_RECALL=0 opt-out, and resource release")
 
 
+def test_tp_recall_hot_budget_sync():
+    import collections
+    import torch.distributed as dist
+
+    env_keys = (
+        "XTIER_RECALL",
+        "XTIER_RECALL_BACKEND",
+        "XTIER_RECALL_BUDGET",
+        "XTIER_RECALL_CHAIN",
+        "XTIER_RECALL_SUFFIX_MIN",
+    )
+    saved_env = {k: os.environ.get(k) for k in env_keys}
+    orig_dist_broadcast = dist.broadcast
+
+    def _make_dspark_inputs(reqs, gamma=5):
+        bs = len(reqs)
+        dt = torch.full((bs, gamma), 500, dtype=torch.int32)
+        anchors = torch.tensor([r.origin_input_ids[-1] for r in reqs], dtype=torch.int32)
+        block_ids = torch.cat([anchors.unsqueeze(1), dt], dim=1).contiguous()
+        verify_ids = block_ids.clone()
+        epi_buf = torch.zeros((bs * gamma,), dtype=torch.int32)
+        conf = torch.full((bs, gamma), 0.2, dtype=torch.float32)
+        seq_lens = torch.tensor(
+            [len(r.origin_input_ids) + len(r.output_ids) - 1 for r in reqs],
+            dtype=torch.int64,
+        )
+        batch = types.SimpleNamespace(reqs=reqs, seq_lens=seq_lens, has_grammar=False)
+        out = types.SimpleNamespace(
+            draft_block=types.SimpleNamespace(draft_tokens=dt),
+            draft_block_ids=block_ids,
+            verify_ids=verify_ids,
+            confidence=conf,
+        )
+        worker = types.SimpleNamespace(_verify_epilogue=types.SimpleNamespace(draft_tokens_buf=epi_buf))
+        kw = {"batch": batch, "bs": bs, "sampling_info": types.SimpleNamespace(facts=types.SimpleNamespace(all_greedy=True))}
+        return worker, kw, out
+
+    def _make_tp_pair(cpu_group, ranks=None, fail_cpu_bcast=False):
+        cpu_bcast_calls = []
+        cpu_payload = [None]
+        dev_payloads = collections.deque()
+
+        def fake_dist_broadcast(tensor, src=0, group=None, async_op=False):
+            del async_op
+            cpu_bcast_calls.append(
+                {
+                    "rank": active_rank[0],
+                    "src": src,
+                    "group": group,
+                    "device": tensor.device.type,
+                    "dtype": tensor.dtype,
+                    "shape": tuple(tensor.shape),
+                }
+            )
+            if fail_cpu_bcast:
+                raise RuntimeError("simulated cpu_group broadcast failure")
+            if active_rank[0] == 0:
+                cpu_payload[0] = tensor.clone()
+            else:
+                tensor.copy_(cpu_payload[0])
+
+        def fake_dev_broadcast(tensor, src=0):
+            assert src == 0
+            if active_rank[0] == 0:
+                dev_payloads.append(tensor.clone())
+            else:
+                tensor.copy_(dev_payloads.popleft())
+
+        active_rank = [0]
+
+        class _FakeTpGroup:
+            def __init__(self, rank_in_group):
+                self.world_size = 2
+                self.rank_in_group = rank_in_group
+                self.cpu_group = cpu_group
+                if ranks is not None:
+                    self.ranks = list(ranks)
+
+            def broadcast(self, tensor, src=0):
+                fake_dev_broadcast(tensor, src=src)
+                return tensor
+
+        return _FakeTpGroup(0), _FakeTpGroup(1), active_rank, cpu_bcast_calls, fake_dist_broadcast
+
+    try:
+        _reset_runtime()
+        if not torch.cuda.is_available():
+            runtime._state["pinned"] = torch.zeros((runtime.RING, runtime.MAX_BS, 32), dtype=torch.int64)
+        os.environ["XTIER_RECALL"] = "1"
+        os.environ["XTIER_RECALL_BACKEND"] = "memory"
+        os.environ["XTIER_RECALL_BUDGET"] = "1"
+        os.environ["XTIER_RECALL_CHAIN"] = "1"
+        os.environ.pop("XTIER_RECALL_SUFFIX_MIN", None)
+
+        hit_origin = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 90, 91, 10, 11, 12, 13, 14, 15, 16, 17]
+        r0_hit = _FakeReq("tp_h0", hit_origin, req_pool_idx=0)
+        r1_miss = _FakeReq("tp_m1", [300, 301, 302, 303, 304, 305, 306, 307], req_pool_idx=7)
+        conf_in = torch.full((2, 5), 0.2, dtype=torch.float32)
+        gen = torch.zeros((2,), dtype=torch.int64)
+        pool_idx = torch.tensor([0, 7], dtype=torch.int64)
+
+        seen_confs = []
+
+        def _planner_stub(planner_self, *, confidence, generation, current_generation, req_pool_indices_cpu):
+            del planner_self, generation, current_generation, req_pool_indices_cpu
+            seen_confs.append(confidence.clone())
+            return 12 if confidence[0, 0].item() >= 0.99 else 6
+
+        rank_states = {
+            0: {"engine": None, "engine_failed": False, "recall_hot": frozenset()},
+            1: {"engine": None, "engine_failed": False, "recall_hot": frozenset()},
+        }
+
+        def run_step(reqs, *, cpu_group, ranks=None, fail_cpu_bcast=False):
+            g0, g1, active_rank, cpu_bcast_calls, fake_bcast = _make_tp_pair(
+                cpu_group, ranks=ranks, fail_cpu_bcast=fail_cpu_bcast
+            )
+            dist.broadcast = fake_bcast
+            results = {}
+            seen_confs.clear()
+            for r, grp in ((0, g0), (1, g1)):
+                active_rank[0] = r
+                recall_core._ENGINE = rank_states[r]["engine"]
+                runtime._state["engine"] = rank_states[r]["engine"]
+                runtime._state["engine_failed"] = rank_states[r]["engine_failed"]
+                runtime._state["recall_hot"] = rank_states[r]["recall_hot"]
+                runtime._state["group"] = grp
+                runtime._counts.clear()
+                worker, kw, out = _make_dspark_inputs(reqs)
+                runtime._on_dspark_propose(worker, kw, out)
+                budget = runtime._around_compute_budget(
+                    _planner_stub,
+                    None,
+                    confidence=conf_in,
+                    generation=gen,
+                    current_generation=gen,
+                    req_pool_indices_cpu=pool_idx,
+                )
+                rank_states[r]["engine"] = runtime._state["engine"]
+                rank_states[r]["engine_failed"] = runtime._state["engine_failed"]
+                rank_states[r]["recall_hot"] = runtime._state["recall_hot"]
+                results[r] = {
+                    "hot": runtime._state["recall_hot"],
+                    "budget": budget,
+                    "conf": seen_confs[-1],
+                    "unsynced": runtime._counts["budget_tp_unsynced"],
+                    "sync_err": runtime._counts["budget_sync_errors"],
+                }
+            return results, cpu_bcast_calls
+
+        fake_cpu_pg = object()
+
+        # 7a. world_size=2 with cpu_group: Recall hit syncs frozenset({0}) and matches budgets on both ranks.
+        res, calls = run_step([r0_hit, r1_miss], cpu_group=fake_cpu_pg)
+        assert len(calls) == 2 and all(
+            c["group"] is fake_cpu_pg and c["src"] == 0 and c["device"] == "cpu" and c["dtype"] == torch.int64
+            and c["shape"] == (3,)
+            for c in calls
+        ), calls
+        assert res[0]["hot"] == res[1]["hot"] == frozenset({0}), res
+        assert torch.equal(res[0]["conf"], res[1]["conf"])
+        assert res[0]["conf"][0].tolist() == [1.0] * 5 and torch.equal(res[0]["conf"][1], conf_in[1])
+        assert res[0]["budget"] == res[1]["budget"] == 12
+
+        # 7b. Subsequent Recall miss step clears stale recall_hot on BOTH ranks.
+        r0_miss = _FakeReq("tp_m0", [400, 401, 402, 403, 404, 405, 406, 407], req_pool_idx=0)
+        res, calls = run_step([r0_miss, r1_miss], cpu_group=fake_cpu_pg)
+        assert len(calls) == 2
+        assert res[0]["hot"] == res[1]["hot"] == frozenset(), res
+        assert torch.equal(res[0]["conf"], conf_in) and torch.equal(res[1]["conf"], conf_in)
+        assert res[0]["budget"] == res[1]["budget"] == 6
+
+        # 7c. world_size=2 with cpu_group=None fails closed (no broadcast, empty recall_hot, unboosted budgets).
+        res, calls = run_step([r0_hit, r1_miss], cpu_group=None)
+        assert len(calls) == 0, calls
+        assert res[0]["hot"] == res[1]["hot"] == frozenset(), res
+        assert res[0]["unsynced"] >= 1 and res[1]["unsynced"] >= 1, res
+        assert res[0]["budget"] == res[1]["budget"] == 6
+        # Direct _around_compute_budget guard also refuses unilateral override when cpu_group is None.
+        runtime._state["group"] = types.SimpleNamespace(world_size=2, rank_in_group=0, cpu_group=None)
+        runtime._state["recall_hot"] = frozenset({0})
+        runtime._counts.clear()
+        seen_confs.clear()
+        b_direct = runtime._around_compute_budget(
+            _planner_stub,
+            None,
+            confidence=conf_in,
+            generation=gen,
+            current_generation=gen,
+            req_pool_indices_cpu=pool_idx,
+        )
+        assert b_direct == 6 and torch.equal(seen_confs[-1], conf_in) and runtime._counts["budget_tp_unsynced"] == 1
+
+        # 7d. Collective error during dist.broadcast fails closed on both ranks.
+        res, calls = run_step([r0_hit, r1_miss], cpu_group=fake_cpu_pg, fail_cpu_bcast=True)
+        assert len(calls) == 2
+        assert res[0]["hot"] == res[1]["hot"] == frozenset(), res
+        assert res[0]["sync_err"] >= 1 and res[1]["sync_err"] >= 1, res
+        assert res[0]["budget"] == res[1]["budget"] == 6
+
+        # 7e. XTIER_RECALL_BUDGET=0 skips collective and clears stale hot set; non-zero group.ranks[0] sets src=2.
+        os.environ["XTIER_RECALL_BUDGET"] = "0"
+        rank_states[1]["recall_hot"] = frozenset({99})
+        res, calls = run_step([r0_hit, r1_miss], cpu_group=fake_cpu_pg)
+        assert len(calls) == 0 and res[0]["hot"] == res[1]["hot"] == frozenset()
+        assert res[0]["budget"] == res[1]["budget"] == 6
+
+        os.environ["XTIER_RECALL_BUDGET"] = "1"
+        res, calls = run_step([r0_hit, r1_miss], cpu_group=fake_cpu_pg, ranks=[2, 3])
+        assert len(calls) == 2 and all(c["src"] == 2 for c in calls), calls
+        assert res[0]["hot"] == res[1]["hot"] == frozenset({0})
+        assert res[0]["budget"] == res[1]["budget"] == 12
+
+        # 7f. TP=1 (world_size=1, no cpu_group) remains unchanged: no collective and rank 0 still boosts.
+        _reset_runtime()
+        tp1_calls = []
+
+        def fake_dist_tp1(*args, **kwargs):
+            tp1_calls.append((args, kwargs))
+
+        dist.broadcast = fake_dist_tp1
+        worker1, kw1, out1 = _make_dspark_inputs([r0_hit, r1_miss])
+        runtime._on_dspark_propose(worker1, kw1, out1)
+        assert len(tp1_calls) == 0 and runtime._state["recall_hot"] == frozenset({0})
+        seen_confs.clear()
+        b_tp1 = runtime._around_compute_budget(
+            _planner_stub,
+            None,
+            confidence=conf_in,
+            generation=gen,
+            current_generation=gen,
+            req_pool_indices_cpu=pool_idx,
+        )
+        assert b_tp1 == 12 and seen_confs[-1][0].tolist() == [1.0] * 5 and torch.equal(seen_confs[-1][1], conf_in[1])
+        print("[PASS] 7. TP=2 recall_hot cpu_group sync, fail-closed without cpu_group, and TP=1 unchanged")
+    finally:
+        dist.broadcast = orig_dist_broadcast
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        _reset_runtime()
+        runtime._state["pinned"] = None
+
+
 def main():
     try:
         test_cpu_suffix_and_propose_after()
@@ -711,6 +966,7 @@ def main():
         test_eagle_adapter_and_truncate()
         test_dfly_adapter_inside_cuda_graph()
         test_install_idempotency_and_cleanup()
+        test_tp_recall_hot_budget_sync()
         print("ALL recall_universal_check TESTS PASSED")
     except Exception as e:
         import traceback
