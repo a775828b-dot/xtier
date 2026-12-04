@@ -22,18 +22,43 @@ API = {'start': 'api/start', 'stop': 'api/stop', 'status': 'api/status', 'job': 
 
 
 class Jobs:
-    """The launch in the background (stop the running server, start, wait until ready), one at a time."""
+    """Serialize control actions, never a long readiness wait. Stop invalidates old work first."""
 
     def __init__(self, console):
         self.console = console
         self.lock = threading.Lock()
+        self.actions = threading.Lock()
+        self.stopping = 0
+        self.stop_generation = 0
         self.job = {'id': 0, 'state': 'idle'}
+
+    def current(self, job):
+        with self.lock:
+            return self.job is job and not job['cancelled']
+
+    def view(self):
+        with self.lock:
+            return {k: v for k, v in self.job.items() if k != 'cancelled'}
+
+    def _finish(self, job, **fields):
+        with self.lock:
+            if self.job is job and not job['cancelled']:
+                job.update(**fields)
 
     def launch(self, model, values):
         with self.lock:
-            if self.job['state'] == 'running':
-                return None, '已有启动任务在进行，等它结束或先停止'
-            self.job = {'id': self.job['id'] + 1, 'state': 'running', 'label': self.console.describe(model, values),
+            if self.stopping or self.job['state'] == 'running':
+                return None, '已有启停任务在进行，等它结束或先停止'
+            stop_generation = self.stop_generation
+        values = self.console.validate(model, values)
+        self.console.build(model, values)
+        label = self.console.describe(model, values)
+        with self.lock:
+            if stop_generation != self.stop_generation:
+                return None, '启动任务已被停止取消'
+            if self.stopping or self.job['state'] == 'running':
+                return None, '已有启停任务在进行，等它结束或先停止'
+            self.job = {'id': self.job['id'] + 1, 'state': 'running', 'label': label,
                         'message': '', 'error': '', 'cancelled': False}
             job = self.job
         threading.Thread(target=self._run, args=(job, model, values), name='xtier-launch', daemon=True).start()
@@ -41,29 +66,54 @@ class Jobs:
 
     def _run(self, job, model, values):
         c, m = self.console, self.console.models[model]
+        cancelled = lambda: not self.current(job)
         try:
-            c.stop()
-            if not c.wait_gpu_free():
+            with self.actions:
+                if cancelled():
+                    return
+                stopped = c.stop()
+                if cancelled():
+                    return
+                if not stopped:
+                    raise RuntimeError('停止旧服务超时')
+            if not c.wait_gpu_free(cancelled=cancelled):
+                if cancelled():
+                    return
                 raise RuntimeError(f"GPU 上还有 {core.gpus().get('mem_used')} GiB 被其他进程占用，先停掉再启动")
-            if job['cancelled']:
-                raise RuntimeError('已手动停止')
-            state = c.start(model, values)
-            c.save_settings(model, values)
-            ok, detail = c.wait_ready(state, m['ready_timeout'])
-            if job['cancelled']:
-                raise RuntimeError('已手动停止')
+            with self.actions:
+                if cancelled():
+                    return
+                state = c.start(model, values)
+                if cancelled():
+                    return
+                c.save_settings(model, values)
+            if cancelled():
+                return
+            ok, detail = c.wait_ready(state, m['ready_timeout'], cancelled=cancelled)
+            if cancelled():
+                return
             if not ok:
-                c.stop(detail)
+                with self.actions:
+                    if cancelled():
+                        return
+                    c.stop(detail)
                 raise RuntimeError(detail)
-            job.update(state='done', message=f"{job['label']} 已就绪：http://127.0.0.1:{m['port']}/v1，模型名 {m['served']}")
+            self._finish(job, state='done', message=f"{job['label']} 已就绪：http://127.0.0.1:{m['port']}/v1，模型名 {m['served']}")
         except Exception as exc:   # the page shows it
-            job.update(state='failed', error=str(exc))
+            self._finish(job, state='failed', error=str(exc))
 
     def stop(self):
         with self.lock:
+            self.stop_generation += 1
+            self.stopping += 1
             if self.job['state'] == 'running':
-                self.job['cancelled'] = True
-        return self.console.stop('手动停止')
+                self.job.update(cancelled=True, state='cancelled', error='已手动停止')
+        try:
+            with self.actions:
+                return self.console.stop('手动停止')
+        finally:
+            with self.lock:
+                self.stopping -= 1
 
 
 def make_handler(console, jobs):
@@ -94,7 +144,7 @@ def make_handler(console, jobs):
             if path == '/api/status':
                 return self._json(console.status())
             if path == '/api/job':
-                return self._json({k: v for k, v in jobs.job.items() if k != 'cancelled'})
+                return self._json(jobs.view())
             self._json({'error': 'not found'}, 404)
 
         def do_POST(self):
@@ -102,15 +152,16 @@ def make_handler(console, jobs):
             if self.headers.get('X-Requested-With') != 'fetch':
                 return self._json({'ok': False, 'error': 'forbidden'}, 403)
             length = min(int(self.headers.get('Content-Length') or 0), 65536)
-            form = parse_qs(self.rfile.read(length).decode('utf-8', 'replace'))
+            form = parse_qs(self.rfile.read(length).decode('utf-8', 'replace'), keep_blank_values=True)
             path = urlparse(self.path).path
             if path == '/api/start':
                 model = (form.get('model') or [''])[0]
                 try:
-                    values = console.validate(model, form)
+                    job, err = jobs.launch(model, form)
                 except ValueError as exc:
                     return self._json({'ok': False, 'error': str(exc)}, 400)
-                job, err = jobs.launch(model, values)
+                except Exception as exc:
+                    return self._json({'ok': False, 'error': str(exc)}, 500)
                 if job is None:
                     return self._json({'ok': False, 'error': err}, 409)
                 return self._json({'ok': True, 'job': job['id'], 'label': job['label']})

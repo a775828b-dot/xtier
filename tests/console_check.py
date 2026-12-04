@@ -333,4 +333,161 @@ assert core.why_down({'log': str(log)}).startswith('[xtier] FATAL: CPU forward f
 log.with_suffix('.guard.log').write_text('2026-11-10 10:00:01 mem_guard: MemAvailable 19 GiB < 20 GiB, killing process '
                                          'group 7 (pid 7); largest: python 300 GiB, \n')
 assert '内存守护' in core.why_down({'log': str(log)}) and '19 GiB' in core.why_down({'log': str(log)})
+
+import contextlib
+from unittest import mock
+
+def _spawn(fn, name=None):
+    t = threading.Thread(target=fn, name=name, daemon=True)
+    t.start()
+    return t
+
+def _mk_console(build_fn=None, stub=False, **kw):
+    m = {**models['qwen38'], 'id': 'm', 'port': 19999, **({'build': build_fn} if build_fn else {})}
+    c = core.Console({'m': m}, tempfile.mkdtemp(prefix='xtier-console-'), runner='setsid', guard_gib=0)
+    c.__dict__.update({'stop': lambda r='': True, 'start': lambda mid, v: {'port': 19999, 'log': ''}, 'wait_gpu_free': lambda *a, **k: True,
+                       'wait_ready': lambda *a, **k: (True, ''), 'save_settings': lambda *a: None} if stub else {}, **kw)
+    return c
+
+@contextlib.contextmanager
+def _serve(target, *events):
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), target if isinstance(target, type) else server.make_handler(target, server.Jobs(target)))
+    t = _spawn(srv.serve_forever)
+    def req(path, body=None):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{srv.server_address[1]}{path}', body,
+                                                               {'X-Requested-With': 'fetch'} if body is not None else {}), timeout=10) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as err:
+            return err.code, json.loads(err.read().decode())
+    try:
+        yield srv.server_address[1] if isinstance(target, type) else req
+    finally:
+        for ev in events:
+            ev.set()
+        srv.shutdown()
+        srv.server_close()
+        t.join(3.0)
+
+def _wait(pred):
+    end = time.monotonic() + 3.0
+    while time.monotonic() < end:
+        if (val := pred()):
+            return val
+        time.sleep(0.01)
+    raise AssertionError('timed out waiting for condition')
+
+def _gate(ev, rel):
+    ev.set()
+    assert rel.wait(3.0)
+
+# Pre-stop validation: build() errors and blank form values reject before stop() or start()
+stops, starts, saved = [], [], []
+c_dir = _mk_console(mock.Mock(side_effect=ValueError('bad')), stop=lambda r='': stops.append(r) or True)
+try:
+    c_dir.start('m', c_dir.defaults('m'))
+    raise AssertionError('start() did not propagate build() ValueError')
+except ValueError:
+    assert not stops
+for exc, body, code, msg in ((None, b'model=m&packs=', 400, ''), (ValueError('bad combo'), b'model=m', 400, 'bad combo'),
+                             (RuntimeError('boom'), b'model=m', 500, 'boom')):
+    with _serve(_mk_console(mock.Mock(side_effect=exc) if exc else None, stub=True,
+                            stop=lambda r='': stops.append(r) or True, start=lambda mid, v: starts.append(mid) or {})) as req:
+        assert (r := req('/api/start', body))[0] == code and r[1]['ok'] is False and msg in r[1]['error'] and not stops and not starts
+
+# Launch / stop concurrency races, cancellation, and stop() failure
+with mock.patch.object(core, 'gpus', return_value={'mem_used': 10.0}):
+    t0 = time.monotonic()
+    assert _mk_console().wait_gpu_free(max_gib=2.0, timeout=60, cancelled=lambda: True) is False and time.monotonic() - t0 < 2.0
+for ep1, ep2, w1, w2 in (('/api/start', '/api/stop', 409, 200), ('/api/stop', '/api/start', 200, 409)):
+    in_ev, rel_ev, box = threading.Event(), threading.Event(), []
+    b = (lambda o, p: _gate(in_ev, rel_ev) or ({'PORT': str(p)}, ['true'])) if ep1 == '/api/start' else None
+    s = (lambda r='': _gate(in_ev, rel_ev) or True) if ep1 == '/api/stop' else (lambda r='': True)
+    with _serve(_mk_console(b, stub=True, stop=s, start=lambda mid, v: starts.append(mid) or {}, save_settings=lambda *a: saved.append(a)), rel_ev) as req:
+        t = _spawn(lambda: box.append(req(ep1, b'model=m')))
+        assert in_ev.wait(3.0) and req(ep2, b'model=m')[0] == w2
+        rel_ev.set()
+        t.join(3.0)
+        assert box[0][0] == w1 and not starts and not saved and (ep1 != '/api/start' or req('/api/job')[1]['state'] == 'idle')
+g_in, g_done, g_rel = threading.Event(), threading.Event(), threading.Event()
+def _gpu_wait(max_gib=2.0, timeout=60, cancelled=None):
+    g_in.set()
+    _wait(lambda: (cancelled and cancelled()) or g_rel.is_set())
+    g_done.set()
+    return False
+with _serve(_mk_console(stub=True, wait_gpu_free=_gpu_wait, start=lambda mid, v: starts.append(mid) or {},
+                        save_settings=lambda *a: saved.append(a)), g_rel) as req:
+    assert req('/api/start', b'model=m')[0] == 200 and g_in.wait(3.0)
+    assert req('/api/stop', b'')[0] == 200 and g_done.wait(3.0) and req('/api/job')[1]['state'] == 'cancelled' and not starts and not saved
+st_in, st_rel, st_stops, st_saved, st_waited, st_box = threading.Event(), threading.Event(), [], [], [], []
+with _serve(_mk_console(stub=True, stop=lambda r='': st_stops.append(r) or True, start=lambda mid, v: _gate(st_in, st_rel) or {'port': 19999, 'log': ''},
+                        save_settings=lambda *a: st_saved.append(a), wait_ready=lambda *a, **k: st_waited.append(a) or (True, '')), st_rel) as req:
+    assert req('/api/start', b'model=m')[0] == 200 and st_in.wait(3.0)
+    stopper = _spawn(lambda: st_box.append(req('/api/stop', b'')))
+    _wait(lambda: req('/api/job')[1]['state'] == 'cancelled')
+    st_rel.set()
+    stopper.join(3.0)
+    assert st_box[0][0] == 200 and st_stops == ['', '手动停止'] and not st_saved and not st_waited and req('/api/job')[1]['state'] == 'cancelled'
+r_in, r_rel, r_ts, r_stops = [threading.Event(), threading.Event()], [threading.Event(), threading.Event()], [], []
+def _staged_ready(state, timeout, cancelled=None):
+    i = len(r_ts)
+    r_ts.append(threading.current_thread())
+    _gate(r_in[i], r_rel[i])
+    return (False, 'old boom') if i == 0 else (True, '')
+with _serve(_mk_console(stub=True, stop=lambda r='': r_stops.append(r) or True, wait_ready=_staged_ready), *r_rel) as req:
+    assert req('/api/start', b'model=m')[0] == 200 and r_in[0].wait(3.0) and req('/api/stop', b'')[0] == 200 and req('/api/job')[1]['state'] == 'cancelled'
+    assert req('/api/start', b'model=m')[1]['job'] == 2 and r_in[1].wait(3.0)
+    before = len(r_stops)
+    for i, want in ((0, 'running'), (1, 'done')):
+        r_rel[i].set()
+        r_ts[i].join(3.0)
+        assert len(r_stops) == before and (job := req('/api/job')[1])['id'] == 2 and job['state'] == want
+with _serve(_mk_console(stub=True, stop=lambda r='': False, start=lambda mid, v: starts.append(mid) or {}, save_settings=lambda *a: saved.append(a))) as req:
+    assert req('/api/start', b'model=m')[0] == 200
+    job = _wait(lambda: j if (j := req('/api/job')[1])['state'] != 'running' else None)
+    assert job['state'] == 'failed' and job['error'] and not starts and not saved
+
+# wait_ready / warm_up cancellation, state ownership guard, and overlapping _waiting tokens
+c_wr, warm_calls, cancel_ev = _mk_console(active=lambda state=None: True), [], threading.Event()
+c_wr.write_state({'port': 1, 'served': 'S', 'log': '', 'stopped_at': 100.0})
+with mock.patch.multiple(core, health=lambda p: cancel_ev.set() or True, warm_up=lambda *a: warm_calls.append(a) or ''):
+    assert c_wr.wait_ready({'port': 1, 'served': 'S', 'log': ''}, 60, cancelled=cancel_ev.is_set) == (False, '已手动停止')
+assert not warm_calls and c_wr.read_state().get('ready_at') is None and c_wr.read_state().get('stopped_at') == 100.0
+seen.clear()
+with _serve(FakeOpenAI) as port2, mock.patch.object(core, 'health', return_value=True):
+    c_wr.write_state({'port': port2, 'served': 'S', 'log': '', 'stopped_at': 123.0})
+    assert c_wr.wait_ready({'port': port2, 'served': 'S', 'log': ''}, 60, cancelled=lambda: len(seen) >= 1) == (False, '已手动停止')
+    assert len(seen) == 1 and c_wr.read_state().get('ready_at') is None and c_wr.read_state().get('stopped_at') == 123.0
+with mock.patch.multiple(core, health=lambda p: True, warm_up=lambda *a: ''):
+    for nxt in ({'stopped_at': 20.0}, {'pid': 101, 'started_at': 30.0}):
+        base_st = {'model': 'm', 'port': 1, 'served': 'S', 'log': '', 'pid': 100, 'started_at': 10.0, 'ready_at': None, 'stopped_at': None}
+        c_own, calls = _mk_console(), iter((False, True))
+        c_own.write_state(base_st)
+        c_own.active = lambda st, ns=nxt, o=c_own, b=base_st, it=calls: (o.write_state({**b, **ns}) if next(it) else None) or True
+        assert c_own.wait_ready(dict(base_st), 60) == (False, '已手动停止')
+        assert (s := c_own.read_state()).get('ready_at') is None and all(s.get(k) == v for k, v in nxt.items())
+c_ov = _mk_console(active=lambda state=None: True)
+c_ov.write_state({'model': 'm', 'port': 19999, 'served': 'S', 'log': '', 'started_at': time.time(), 'ready_at': None})
+w_in, w_go, c_ev = ([threading.Event(), threading.Event()] for _ in range(3))
+with mock.patch.multiple(core, health=lambda p: _gate(w_in[int(threading.current_thread().name)], w_go[int(threading.current_thread().name)]) or True,
+                         models_ok=lambda p: True, gpus=lambda: {}):
+    ts = [_spawn(lambda i=i: c_ov.wait_ready({'port': 19999, 'served': 'S', 'log': ''}, 60, cancelled=c_ev[i].is_set), str(i)) for i in (0, 1)]
+    try:
+        assert w_in[0].wait(3.0) and w_in[1].wait(3.0)
+        c_ev[0].set()
+        w_go[0].set()
+        ts[0].join(3.0)
+        assert c_ov.status()['state'] == 'loading'
+    finally:
+        for ev in c_ev + w_go:
+            ev.set()
+        for t in ts:
+            t.join(3.0)
+
+# UI cancelled/busy/reattach/poll checks and unchanged /api/status schema
+assert all(s in page for s in ("st.state === 'cancelled'", 'runningHere || busy', 'API.job', '后台启动中：'))
+assert ui.JS.split('async function poll()')[1].split('document.addEventListener')[0].count('clearTimeout(timer)') >= 2
+with _serve(_mk_console()) as req:
+    assert (res := req('/api/status'))[0] == 200 and 'job' not in res[1]
+
 print(f'console ok: {len(models)} models, {combos} option combinations built, warm-up requests checked')
