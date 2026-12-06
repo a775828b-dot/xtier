@@ -39,9 +39,9 @@ ln -s lib $CU/lib64
 ## 2. XTier and the tested SGLang
 
 ```bash
-git clone -b v0.1.15 https://github.com/a775828b-dot/xtier $DATA/src/xtier
+git clone -b v0.1.16 https://github.com/a775828b-dot/xtier $DATA/src/xtier
 git clone https://github.com/sgl-project/sglang $DATA/src/sglang
-git -C $DATA/src/sglang checkout 4f705e351b
+git -C $DATA/src/sglang checkout 58859cd81a
 
 SGLANG_BUILD_RUST_EXTS=none $P -m pip install --no-build-isolation \
   -c $DATA/src/xtier/constraints.txt -e $DATA/src/sglang/python

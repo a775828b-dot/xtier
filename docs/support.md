@@ -72,13 +72,13 @@ MiniMax-M3.1-Flash 只在 RTX PRO 5000 上跑过整模型，用 SGLang 的 M3.1 
 | 未命中专家 GPU 代算 | 三个模型能跑；本机反而变慢，弱 CPU 只模拟过（8 线程 +6–7%） | 关 |
 | 投机解码 | DeepSeek DSpark、GLM EAGLE、Qwen MTP，都是整模型 | 启动台按模型 |
 
-## v0.1.15 的测试环境
+## v0.1.16 的测试环境
 
-SGLang 跟到 main `4f705e351b`（`flashinfer-python 0.7.5.post1`、`sgl-deepseek-recipe 0.2.2`、`xgrammar 0.2.9`；torch `2.14.1+cu130`、CUDA `13.0.3`、`sglang-kernel 0.4.11`、`sgl-deep-gemm 0.2.9`、`sgl-flash-mla 1.0.5`、`sgl-fa3 0.1.0` 保持不变），详见[跟进记录](reports/2026-12-02-sglang-4f705e3.md)。
+SGLang 跟到 main `58859cd81a`（较 `4f705e351b` 推进 488 个提交，核心依赖零变更：`torch 2.14.1+cu130`、CUDA `13.0.3`、`flashinfer-python 0.7.5.post1`、`sglang-kernel 0.4.11`、`sgl-deep-gemm 0.2.9`、`sgl-flash-mla 1.0.5`、`sgl-deepseek-recipe 0.2.2`、`sgl-fa3 0.1.0`、`xgrammar 0.2.9` 全部保持不变），详见[跟进记录](reports/2026-12-07-sglang-58859cd.md)。
 
 | 项目 | 版本 |
 |---|---|
-| SGLang | main `4f705e351b`（2026-12-01） |
+| SGLang | main `58859cd81a`（2026-12-06） |
 | Python | 3.12.3 |
 | PyTorch | 2.14.1+cu130（CUDA 13.0） |
 | FlashInfer | 0.7.5.post1 |
