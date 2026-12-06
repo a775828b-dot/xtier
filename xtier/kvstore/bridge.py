@@ -731,7 +731,7 @@ def install(registry, hook_type) -> list[str]:
     def around_cgroup_memory_headroom(original_fn, *args, **kwargs):
         try:
             return original_fn(*args, **kwargs)
-        except ValueError as err:
+        except (ValueError, RuntimeError) as err:
             logger.warning(
                 'xtier kvstore bridge: unresolvable container cgroup memory path (%s); '
                 'falling back to host available memory',

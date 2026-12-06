@@ -151,34 +151,25 @@ def test_thinking_grammar_fastpath():
         def resolve(self):
             return self._next, self._sib, self._toks
 
-    req = types.SimpleNamespace(grammar=rg)
-    sinfo = types.SimpleNamespace(vocab_size=1024)
-    barrier_runs = [0]
-
-    def _barrier():
-        barrier_runs[0] += 1
-
     # Even if first token of </think> (900) appears, without 901 reasoning cannot close -> returns None!
-    m1 = thinking_grammar._build_grammar_vocab_mask(
-        gm.build_grammar_vocab_mask,
-        reqs=[req],
+    m1 = thinking_grammar._build_verify_grammar_mask(
+        gm.build_verify_grammar_mask,
+        grammars=[rg],
         tree=_FakeTree([[0, 11, 900, 22]]),
-        sampling_info=sinfo,
+        vocab_size=1024,
         device='cpu',
-        barrier=_barrier,
     )
-    _check(m1 is None and barrier_runs[0] == 1 and inner.fill_calls == 0, 'spec thinking fast-path failed to elide mask')
+    _check(m1 is None and inner.fill_calls == 0, 'spec thinking fast-path failed to elide mask')
 
     # 3. Exact boundary burst: draft tokens include [0, 900, 901, 42] -> closes </think> at idx 2, MUST build mask!
-    m2 = thinking_grammar._build_grammar_vocab_mask(
-        gm.build_grammar_vocab_mask,
-        reqs=[req],
+    m2 = thinking_grammar._build_verify_grammar_mask(
+        gm.build_verify_grammar_mask,
+        grammars=[rg],
         tree=_FakeTree([[0, 900, 901, 42]]),
-        sampling_info=sinfo,
+        vocab_size=1024,
         device='cpu',
-        barrier=_barrier,
     )
-    _check(m2 is not None and barrier_runs[0] == 2 and inner.fill_calls >= 1,
+    _check(m2 is not None and inner.fill_calls >= 1,
            'boundary burst containing </think> must fall through and build inner grammar mask')
     # Verify row 2 (right after 901 closes </think>) only allows token 42!
     row2 = m2.vocab_mask[2]

@@ -165,6 +165,7 @@ def _init(original, self, num_embeddings, dim, layer_id, column_bounds, *args, m
     self.row_start, row_end = shard_range(num_embeddings, column_bounds, get_parallel().tp_rank, self.tp_size)
     self.rows = row_end - self.row_start
     self.host_table = None
+    self._offload_backend = None
     # what SGLang's __init__ sets for its peer reads, host table and DP lookups; none of them serves rows on NVMe, so
     # forward() comes to _lookup and the rows to _owned_rows (replaced below); a peer read falls back to the all-reduce
     self._sort_host_reads = False

@@ -194,8 +194,8 @@ assert tail.setting() == (4, 8)
 p = small()
 ids = torch.randperm(10, generator=g)[:K].int().view(1, K)
 x, y = torch.zeros(1, H).bfloat16(), torch.zeros(1, H)
-p.forward_decode(1, K, x.view(torch.int16).data_ptr(), ids.data_ptr(), torch.rand(1, K, generator=g).data_ptr(),
-                 y.data_ptr())
+rw = torch.rand(1, K, generator=g)
+p.forward_decode(1, K, x.view(torch.int16).data_ptr(), ids.data_ptr(), rw.data_ptr(), y.data_ptr())
 assert p.tail_stats()[0] == 0, '4/8 looked at a top-6 call'
 p.close()
 try:

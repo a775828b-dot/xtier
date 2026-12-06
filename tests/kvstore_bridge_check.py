@@ -119,7 +119,10 @@ def main():
         cg_hook = reg1.fns['sglang.srt.mem_cache.host_memory._cgroup_memory_headroom']
         def _bad_cg():
             raise ValueError('Cannot resolve cgroup memory path: /../../jupyter-children')
+        def _bad_cg_rt():
+            raise RuntimeError('Cannot resolve cgroup memory path: /../../jupyter-children')
         _check(cg_hook(_bad_cg) is None, 'cgroup hook must swallow relative-path ValueError and return None')
+        _check(cg_hook(_bad_cg_rt) is None, 'cgroup hook must swallow relative-path RuntimeError and return None')
         _check(cg_hook(lambda: 4096) == 4096, 'cgroup hook must pass through normal headroom')
 
         # 3. Packed sub-byte MHA normalization (e.g. NVFP4 uint8 [m, 2, 128] declaring head_dim=256)

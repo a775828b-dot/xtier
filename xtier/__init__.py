@@ -2,5 +2,5 @@
 
 __version__ = "0.1.15"
 
-# The SGLang main commit this XTier is tested with (2026-12-01): README, tools/check_sglang.py, a warning at load
-SGLANG_COMMIT = "4f705e351b"
+# The SGLang main commit this XTier is tested with (2026-12-07): README, tools/check_sglang.py, a warning at load
+SGLANG_COMMIT = "58859cd81a"

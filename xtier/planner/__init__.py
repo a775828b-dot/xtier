@@ -28,11 +28,11 @@ def cache_plan() -> dict[int, int]:
 
 def layer_config(layer_idx: int):
     """XTier's decision for the FusedMoE layer being built, or None to leave it to SGLang."""
-    from sglang.srt.runtime_context import get_flags
+    from sglang.srt.layers.moe.utils import is_draft_moe_model
 
     from xtier.backend.method import LayerConfig
 
-    if get_flags().moe.in_speculative_scope:   # a speculative draft's layers
+    if is_draft_moe_model():   # a speculative draft's layers
         if not config.draft():
             return None
         return LayerConfig(layer_id=int(layer_idx), threads=config.threads(), cache_slots=config.draft_slots(),

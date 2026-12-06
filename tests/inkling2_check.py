@@ -357,17 +357,18 @@ def test_phase_bc_optimizations():
     def _qkvr_call(t):
         return fw.forward(w_lin, t), None
     w_lin_mod = types.SimpleNamespace(weight=w_lin.weight, bias=None, _xtier_fp8_scale=q_s, _xtier_w8a8=True, __call__=_qkvr_call)
-    # Build mock Inkling2Attention with _project_qkvr
+    # Build mock Inkling2Attention with [K, V, Q, R, gate, sink] kvqr layout (SGLang #53372)
     class _MockAttn:
         def __init__(self):
-            self.split_sizes = [256, 128, 128, 128, 64, 64]
-            self.qkvr = lambda t: _qkvr_call(t)
-            self.qkvr.weight = w_lin.weight
-            self.qkvr.bias = None
-            self.qkvr._xtier_fp8_scale = q_s
-            self.qkvr._xtier_w8a8 = True
-        def _project_qkvr(self, t):
-            return self.qkvr(t)[0].split(self.split_sizes, dim=-1)[:6]
+            self.split_sizes = [128, 128, 256, 128, 64, 64]
+            self.kvqr = lambda t: _qkvr_call(t)
+            self.kvqr.weight = w_lin.weight
+            self.kvqr.bias = None
+            self.kvqr._xtier_fp8_scale = q_s
+            self.kvqr._xtier_w8a8 = True
+        def _split_qkvr(self, projected):
+            k, v, q, r, gate, sinks = projected.split(self.split_sizes, dim=-1)[:6]
+            return q, k, v, r, gate, sinks
     ma = _MockAttn()
     srcs = types.SimpleNamespace(
         q=torch.randn(64, 256, dtype=torch.bfloat16, device='cuda'),
@@ -375,7 +376,7 @@ def test_phase_bc_optimizations():
         v=torch.randn(64, 256, dtype=torch.bfloat16, device='cuda'),
     )
     def _orig_proj(self, s):
-        qp, kp, vp = (p.split(self.split_sizes, dim=-1)[:6] for p in self.qkvr(torch.cat([s.q, s.k, s.v]))[0].chunk(3))
+        qp, kp, vp = (self._split_qkvr(p) for p in self.kvqr(torch.cat([s.q, s.k, s.v]))[0].chunk(3))
         return qp[0], kp[1], vp[2], qp[3], qp[4], qp[5]
     r_ref = _orig_proj(ma, srcs)
     r_opt = attn._project_sources(_orig_proj, ma, srcs)

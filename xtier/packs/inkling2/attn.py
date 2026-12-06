@@ -96,25 +96,31 @@ def _linear_slice(layer, x, start, end):
 
 
 def _project_sources(original, self, sources, *args, **kwargs):
-    # On Global Attention prefill with 3 distinct AttentionSources (q, k, v), upstream SGLang stacks
-    # (3*M, H) into qkvr -> allocates 3x output (~5.3 GiB at 64K) and discards 2/3 of the GEMM.
-    # For prefill (M > 32, outside CUDA graph capture), project q_proj on sources.q and only the
-    # k/v slices on sources.k/sources.v: bitwise identical, 2.6x less FLOPs, -3.3 GiB peak VRAM.
+    # Upstream SGLang 58859cd81a (#53372) reordered kvqr to [K, V, Q, R, gate, sink(, pad)] and added
+    # sliced BF16 prefill for M >= 256, but _can_slice_qkvr_prefill() rejects FP8-quantized weights
+    # (XTIER_FP8_WEIGHTS=1), falling back to a 3x stacked (3*M, H) GEMM (~5.3 GiB at 64K).
+    # For FP8 kvqr (or medium prefill 32 < M < 256) outside CUDA graph capture, project each source
+    # directly onto its contiguous weight slice: 0 wasted FLOPs, -3.3 GiB peak VRAM.
+    kvqr = getattr(self, 'kvqr', None)
     if (
-        len({id(sources.q), id(sources.k), id(sources.v)}) == 3
+        kvqr is not None
+        and len({id(sources.q), id(sources.k), id(sources.v)}) == 3
         and sources.q.shape[0] > 32
         and not torch.cuda.is_current_stream_capturing()
-        and hasattr(self, 'qkvr')
         and hasattr(self, 'split_sizes')
         and len(self.split_sizes) >= 6
-        and getattr(self.qkvr, 'weight', None) is not None
+        and getattr(kvqr, 'weight', None) is not None
+        and (getattr(kvqr, '_xtier_fp8_scale', None) is not None or sources.q.shape[0] < 256)
     ):
-        s0, s1, s2 = int(self.split_sizes[0]), int(self.split_sizes[1]), int(self.split_sizes[2])
-        q_proj = self._project_qkvr(sources.q)
-        k_out = _linear_slice(self.qkvr, sources.k, s0, s0 + s1)
-        v_out = _linear_slice(self.qkvr, sources.v, s0 + s1, s0 + s1 + s2)
-        q, _, _, r, gate, sinks = q_proj
-        return q, k_out, v_out, r, gate, sinks
+        v_lo = int(self.split_sizes[0])
+        q_lo = v_lo + int(self.split_sizes[1])
+        total = sum(int(s) for s in self.split_sizes)
+        if int(kvqr.weight.shape[0]) == total:
+            k_out = _linear_slice(kvqr, sources.k, 0, v_lo)
+            v_out = _linear_slice(kvqr, sources.v, v_lo, q_lo)
+            qrgs = _linear_slice(kvqr, sources.q, q_lo, total)
+            q, r, gate, sinks = qrgs.split(self.split_sizes[2:], dim=-1)[:4]
+            return q, k_out, v_out, r, gate, sinks
     return original(self, sources, *args, **kwargs)
 
 

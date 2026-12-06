@@ -471,25 +471,30 @@ def _worker_alloc_memory_pool(original, self, *args, **kwargs):
     return result
 
 
-def _worker_forward_decode(original, self, batch, on_publish):
+def _worker_forward_decode(original, self, batch, on_publish=None, *args, **kwargs):
     from xtier.packs.speculative import recall
 
     recall.prepare_dfly_step(self.dfly, batch, self.block_size - 1)
     try:
-        return original(self, batch, on_publish)
+        return original(self, batch, on_publish, *args, **kwargs)
     finally:
         if self.dfly.active_flags is not None:
             self.dfly.active_flags[: len(batch.seq_lens) * self.block_size].fill_(1)
 
 
-def _worker_accept(original, self, verify, draft_input, candidates, next_token_logits):
+def _worker_accept(original, self, *, candidates, next_token_logits, sampling_info, draft_input):
     caps_buf = getattr(self.dfly, 'verify_caps', None)
     if caps_buf is None:
-        return original(self, verify, draft_input, candidates, next_token_logits)
+        return original(
+            self,
+            candidates=candidates,
+            next_token_logits=next_token_logits,
+            sampling_info=sampling_info,
+            draft_input=draft_input,
+        )
 
     bs = candidates.shape[0]
     caps = caps_buf[:bs]
-    sampling_info = verify.batch.sampling_info
     from sglang.srt.speculative.dflash_utils import is_dflash_sampling_verify_available
     from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
 
@@ -498,7 +503,6 @@ def _worker_accept(original, self, verify, draft_input, candidates, next_token_l
         and not sampling_info.facts.all_greedy
         and is_dflash_sampling_verify_available()
     ):
-        verify.adjust(next_token_logits, candidates)
         num_correct_drafts, bonus = _sampling_accept_capped(
             candidates=candidates,
             next_token_logits=next_token_logits,
@@ -512,7 +516,11 @@ def _worker_accept(original, self, verify, draft_input, candidates, next_token_l
         return num_correct_drafts, bonus, None
 
     num_correct_drafts, bonus, target_predict = original(
-        self, verify, draft_input, candidates, next_token_logits
+        self,
+        candidates=candidates,
+        next_token_logits=next_token_logits,
+        sampling_info=sampling_info,
+        draft_input=draft_input,
     )
     max_drafts = (caps - 1).to(num_correct_drafts.dtype)
     num_correct_drafts = torch.minimum(num_correct_drafts, max_drafts)

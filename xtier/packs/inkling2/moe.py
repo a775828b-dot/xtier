@@ -419,6 +419,7 @@ class Inkling2LayerBackend:
 
 
 def _experts_init(original, self, config_obj, num_experts, checkpoint_prefix, quant_config):
+    from sglang.srt.layers.moe.utils import get_moe_a2a_backend
     from sglang.srt.layers.utils.common import set_weight_attrs
     from sglang.srt.runtime_context import get_parallel
 
@@ -443,6 +444,7 @@ def _experts_init(original, self, config_obj, num_experts, checkpoint_prefix, qu
     scale_format = 'nvfp4' if nvfp4_w13 else 'mxfp8'
 
     nn.Module.__init__(self)
+    self.moe_a2a_backend = get_moe_a2a_backend()
     self.tp_rank, self.tp_size = 0, 1
     self.ep_rank, self.ep_size = 0, 1
     self.num_global_experts = num_experts

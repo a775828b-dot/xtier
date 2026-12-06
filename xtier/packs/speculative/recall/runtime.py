@@ -918,7 +918,12 @@ def _around_process_decode(original, self, batch, result, *args, **kwargs):
     if eng is None or batch.spec_algorithm.is_none():
         return original(self, batch, result, *args, **kwargs)
     reqs = list(batch.reqs)
-    before = [len(r.origin_input_ids) + len(r.output_ids) for r in reqs]
+    emitted = getattr(result, "emitted_accept_tokens", None) if getattr(result, "output_emitted", False) else None
+    before = [
+        len(r.origin_input_ids) + len(r.output_ids)
+        - (len(emitted[i]) if emitted is not None and i < len(emitted) and emitted[i] is not None else 0)
+        for i, r in enumerate(reqs)
+    ]
     ret = original(self, batch, result, *args, **kwargs)
     try:
         for req, Lb in zip(reqs, before):

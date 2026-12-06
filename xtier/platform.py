@@ -398,7 +398,7 @@ async def _parallel_tokenize_texts(original, self, texts, is_cross_encoder=False
             try:
                 ids = _try_parallel_bpe_encode(tok, texts)
                 if ids is not None:
-                    return ids, None
+                    return ids, None, None
             except Exception as e:
                 logger.debug('xtier: parallel BPE tokenization fell back: %s', e)
     return await original(self, texts, is_cross_encoder, *args, **kwargs)

@@ -9,7 +9,10 @@ if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
 import deep_gemm
 
 from sglang.kernels.ops.attention.dsv4.candidate_blocks import candidate_block_mask
-from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import topk_ragged
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+from sglang.srt.layers.attention.dsv4.v41_indexer.selector import TopKSelector
+
+topk_ragged = TopKSelector(DSATopKBackend.SGL_KERNEL).ragged
 
 from xtier.packs.deepseek_v4 import dsa_indexer_sm120 as dsa
 dev = 'cuda'

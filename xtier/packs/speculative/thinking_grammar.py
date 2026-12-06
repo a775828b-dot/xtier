@@ -3,7 +3,7 @@ unconstrained reasoning region (XTIER_THINKING_GRAMMAR_FAST=1, default on).
 
 SGLang's ReasonerGrammarObject already defers inner JSON/EBNF grammar constraints until ``think_end_ids`` or
 ``tool_start_ids`` completes, leaving every bit of ``vocab_mask`` set to 1 while thinking (when no think-token budget or
-strict thinking token filter is active). Returning ``None`` from ``build_grammar_mask`` / ``build_grammar_vocab_mask``
+strict thinking token filter is active). Returning ``None`` from ``build_grammar_mask`` / ``build_verify_grammar_mask``
 when no token in the step can complete a reasoning terminator elides the CPU bitmask allocation, DFS walk, H2D DMA copy,
 and device ``apply_vocab_mask`` kernel without altering token acceptance or risking boundary overshoot.
 """
@@ -48,18 +48,15 @@ def _build_grammar_mask(original, grammars, *args, **kwargs):
     return original(grammars, *args, **kwargs)
 
 
-def _build_grammar_vocab_mask(original, *, reqs, tree, sampling_info, device, barrier):
-    # Check fast-path eligibility after advancing previous step's committed tokens via barrier.
-    # If not eligible, pass barrier=None into original so barrier() never runs twice.
-    if barrier is not None:
-        barrier()
-    active_reqs = [(i, r.grammar) for i, r in enumerate(reqs) if r.grammar is not None]
-    if not active_reqs:
+def _build_verify_grammar_mask(original, *, grammars, tree, vocab_size, device):
+    # Caller (VerifyStep.adjust) already ran the sampling barrier before invoking build_verify_grammar_mask.
+    active_grammars = [(i, g) for i, g in enumerate(grammars) if g is not None]
+    if not active_grammars:
         return None
-    if all(_is_unconstrained_thinking(g) for _, g in active_reqs):
+    if all(_is_unconstrained_thinking(g) for _, g in active_grammars):
         _, _, draft_tokens_cpu = tree.resolve()
         hit_boundary = False
-        for i, g in active_reqs:
+        for i, g in active_grammars:
             stop_last = _boundary_end_tokens(g)
             row_tokens = draft_tokens_cpu[i].tolist()
             if any(tok in stop_last for tok in row_tokens):
@@ -67,11 +64,11 @@ def _build_grammar_vocab_mask(original, *, reqs, tree, sampling_info, device, ba
                 break
         if not hit_boundary:
             return None
-    return original(reqs=reqs, tree=tree, sampling_info=sampling_info, device=device, barrier=None)
+    return original(grammars=grammars, tree=tree, vocab_size=vocab_size, device=device)
 
 
 def install(registry, hook_type):
     if not ENABLED:
         return
     registry.register(f'{GM}.build_grammar_mask', _build_grammar_mask, hook_type.AROUND)
-    registry.register(f'{GM}.build_grammar_vocab_mask', _build_grammar_vocab_mask, hook_type.AROUND)
+    registry.register(f'{GM}.build_verify_grammar_mask', _build_verify_grammar_mask, hook_type.AROUND)
