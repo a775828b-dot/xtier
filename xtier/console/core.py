@@ -210,13 +210,16 @@ _WARM_TEXT = 'The console sends a few requests through the server before it repo
 WARM_REPEATS = (20, 150, 400)
 
 
-def warm_up(port, served, deadline):
+def warm_up(port, served, deadline, cancelled=None):
     """Sampled chat requests of about 340, 2,500 and 6,800 prompt tokens, one after the other, each to its end. They run
     what /health's one-token generation does not reach, and so what a server builds on its first use: FlashInfer's
     sampling module, the kernels of each prefill regime, Triton kernels changed since the last start. With a cold JIT
     cache that is a minute or more (10-26: the first client request after a start waited 88 s). Until the monotonic
     deadline; returns '' or why a request failed (the server stays up either way)."""
+    is_cancelled = cancelled or (lambda: False)
     for tag, repeat in zip('ABC', WARM_REPEATS):
+        if is_cancelled():
+            return ''
         body = {'model': served, 'max_tokens': 8, 'temperature': 1.0, 'top_p': 0.95, 'top_k': 40,
                 'messages': [{'role': 'user', 'content': f'Warm-up {tag}. ' + _WARM_TEXT * repeat + 'Reply with ok.'}]}
         req = urllib.request.Request(f'http://127.0.0.1:{port}/v1/chat/completions', json.dumps(body).encode(),
@@ -304,7 +307,7 @@ def _read_json(path):
 def _write_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix('.tmp')
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
     tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     tmp.replace(path)
 
@@ -452,7 +455,7 @@ class Console:
         self.runner = ('systemd' if _user_systemd() else 'setsid') if runner == 'auto' else runner
         self.unit, self.guard_gib, self.cwd = unit, guard_gib, Path(cwd or REPO)
         self.cpu_weight = int(cpu_weight or 0)
-        self._waiting = set()   # ports wait_ready() is still bringing up: status() says loading until it is done
+        self._waiting = set()   # (port, token) wait_ready() calls in flight: status() says loading until all finish
         self._status = {'t': 0.0, 'body': None}
         self._lock = threading.Lock()
 
@@ -558,8 +561,8 @@ class Console:
 
     def start(self, model, values):
         """Launch the server of model (validated values), with the host memory guard beside it; returns the state."""
-        self.stop()
         env_add, argv = self.build(model, values)
+        self.stop()
         self.log_dir.mkdir(parents=True, exist_ok=True)
         log = self.log_dir / f"xtier-{model}-{time.strftime('%Y%m%d-%H%M%S')}.log"
         # the console's environment minus anything that looks like a credential
@@ -593,7 +596,8 @@ class Console:
                     stdin=subprocess.DEVNULL, stdout=gfh, stderr=subprocess.STDOUT, start_new_session=True)
             threading.Thread(target=guard.wait, name='xtier-guard-reaper', daemon=True).start()
             state['guard_pgid'] = guard.pid
-        self.write_state(state)
+        with self._lock:
+            self.write_state(state)
         return state
 
     def stop(self, reason=''):
@@ -619,39 +623,61 @@ class Console:
                 _signal_group(state['pgid'], signal.SIGKILL)
                 time.sleep(2)
         if was:
-            state.update(stopped_at=time.time(), error=reason or state.get('error', ''))
-            self.write_state(state)
+            with self._lock:
+                state.update(stopped_at=time.time(), error=reason or state.get('error', ''))
+                self.write_state(state)
         return not (state and self.active(state))
 
-    def wait_ready(self, state, timeout):
-        """Until /health passes and the warm-up requests ran (True, ''), the server exits or timeout seconds pass
-        (False, why). The page shows the warm-up as the last loading phase ("预热")."""
+    def wait_ready(self, state, timeout, cancelled=None):
+        """Until /health passes and the warm-up requests ran (True, ''), the server exits, cancelled() turns true,
+        or timeout seconds pass (False, why). The page shows the warm-up as the last loading phase ("预热")."""
         deadline = time.monotonic() + timeout
-        self._waiting.add(state['port'])
+        is_cancelled = cancelled or (lambda: False)
+        token = (state['port'], object())
+        with self._lock:
+            self._waiting.add(token)
         try:
             while time.monotonic() < deadline:
+                if is_cancelled():
+                    return False, '已手动停止'
                 if not self.active(state):
                     return False, '服务提前退出：' + (why_down(state) or ' | '.join(log_tail(state.get('log'), 6)))
                 if health(state['port']):
+                    if is_cancelled():
+                        return False, '已手动停止'
                     t0 = time.monotonic()
-                    why = warm_up(state['port'], state.get('served'), deadline)
+                    why = warm_up(state['port'], state.get('served'), deadline, cancelled)
+                    if is_cancelled():
+                        return False, '已手动停止'
                     _note(state.get('log'), f'warm-up {"failed after" if why else "done in"} '
                                             f'{time.monotonic() - t0:.1f} s{": " + why if why else ""}')
                     if not self.active(state):   # the warm-up took the server down (out of memory, a crash)
                         return False, '服务在预热时退出：' + (why_down(state)
                                                              or ' | '.join(log_tail(state.get('log'), 6)))
-                    state['ready_at'] = time.time()
-                    self.write_state(state)
+                    with self._lock:
+                        if is_cancelled():
+                            return False, '已手动停止'
+                        current = self.read_state()
+                        if current and (current.get('stopped_at')
+                                        or (state.get('started_at') and current.get('started_at') != state.get('started_at'))
+                                        or (state.get('pid') and current.get('pid') != state.get('pid'))):
+                            return False, '已手动停止'
+                        state['ready_at'] = time.time()
+                        self.write_state(state)
                     return True, ''
                 time.sleep(3)
             return False, f'启动超时（{timeout // 60} 分钟）'
         finally:
-            self._waiting.discard(state['port'])
+            with self._lock:
+                self._waiting.discard(token)
 
-    def wait_gpu_free(self, max_gib=2.0, timeout=60):
+    def wait_gpu_free(self, max_gib=2.0, timeout=60, cancelled=None):
         """After a stop: until the GPUs hold at most max_gib (memory of other processes stays); True when they do."""
         deadline = time.monotonic() + timeout
+        is_cancelled = cancelled or (lambda: False)
         while True:
+            if is_cancelled():
+                return False
             g = gpus()
             if not g or g['mem_used'] <= max_gib:
                 return True
@@ -675,10 +701,12 @@ class Console:
                         elapsed=round(time.time() - state.get('started_at', time.time())),
                         version=version[-1] if version else '', layers=len(set(_LAYER.findall(text))))
             why = why_down(state, text)
+            with self._lock:
+                waiting = any(p == state.get('port') for p, _ in self._waiting)
             if why:   # still in its scope, but going
                 body.update(state='failed', error=why, tail=log_tail(state.get('log'), 6))
             # online once wait_ready saw /health pass; /v1/models when nothing here waits (the console restarted)
-            elif state.get('ready_at') or (state.get('port') not in self._waiting and models_ok(state.get('port'))):
+            elif state.get('ready_at') or (not waiting and models_ok(state.get('port'))):
                 decodes = _DECODE_AT.findall(text)[-40:]
                 prefills = _PREFILL_AT.findall(text)
                 body.update(state='online', progress=100, phase='online', phase_label='在线')
