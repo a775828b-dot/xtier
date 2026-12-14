@@ -44,7 +44,7 @@ def _common():
 
 MODEL = {
     'id': 'ds41', 'order': 30,
-    'name': 'DeepSeek V4.1 Flash (1214 / 1017)', 'code': 'DSV4.1', 'port': 18190, 'served': 'DeepSeek-V4.1-Flash-1214',
+    'name': 'DeepSeek V4.1 Flash (1214 / 1017)', 'code': 'DSV4.1', 'port': 18190, 'served': 'DeepSeek-V4.1-Flash',
     'spec': 'DSpark', 'arch': '40 层 · 384 专家 · Engram 189 GB 行放 NVMe · MXFP4',
     'hardware': 'RTX PRO 5000 · 2×EPYC 9334 NPS4', 'ready_timeout': 2400,
     # README agent speed (production's agent_bench, two rounds, 2026-11-24: these defaults, compact verification,

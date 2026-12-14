@@ -69,7 +69,7 @@ else
   export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=0
 fi
 TOKEN_POOL=$((KV_POOL >= 1048576 ? KV_POOL + 512 : KV_POOL))
-exec $D/env/bin/python -m sglang.launch_server --model-path $M --served-model-name DeepSeek-V4.1-Flash-1017 \
+exec $D/env/bin/python -m sglang.launch_server --model-path $M --served-model-name "${XTIER_SERVED_MODEL:-DeepSeek-V4.1-Flash}" \
   --host 127.0.0.1 --port ${PORT:-18190} --tp-size 1 --trust-remote-code --skip-server-warmup \
   --max-running-requests 4 --chunked-prefill-size $BATCH --max-prefill-tokens $BATCH \
   --context-length "$SEQ_LEN" --max-total-tokens "$TOKEN_POOL" "${CTX_ARGS[@]}" --mem-fraction-static ${MEM:-0.85} \
