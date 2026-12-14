@@ -21,7 +21,7 @@ export XTIER_DOWN_GRAIN=${XTIER_DOWN_GRAIN:-24} XTIER_THP=${XTIER_THP:-${XTIER_F
 export XTIER_ENGRAM_ROWS=${XTIER_ENGRAM_ROWS:-nvme} XTIER_ENGRAM_MODEL=$M XTIER_ENGRAM_CACHE_GIB=${XTIER_ENGRAM_CACHE_GIB:-4}
 # expert cache: 50 slots on every layer (production 22528-token chunks), production profile and adaptation
 export XTIER_CACHE_SLOTS=${XTIER_CACHE_SLOTS:-50} XTIER_CACHE_EVERY=${XTIER_CACHE_EVERY:-2} XTIER_CACHE_SWAPS=${XTIER_CACHE_SWAPS:-32}
-export XTIER_CACHE_LOG=${XTIER_CACHE_LOG:-500} XTIER_CACHE_PROFILE=${XTIER_CACHE_PROFILE:-$P/deploy/lkqstrata-ds41-seed.json}
+export XTIER_CACHE_LOG=${XTIER_CACHE_LOG:-500} XTIER_CACHE_PROFILE=${XTIER_CACHE_PROFILE-$P/deploy/lkqstrata-ds41-seed.json}
 # prefill as in production: FP4 tensor cores, 6 prefetched chunks, 8-expert chunks with route accumulation, TF32
 # Down and the production tiles. Production's lkqmoe runtime {"hybrid_prefill_max": 6144, "cpu_prefill_below": 1024}
 # means: below 1024 tokens on the CPU, up to 6144 the experts split between the GPU and the CPU (here
@@ -56,10 +56,23 @@ if [ "${DSPARK:-0}" = 1 ]; then
     SPEC+=(--speculative-dspark-align-verify-tokens-to-graph-tier)
   fi
 fi
+CONTEXT=${CONTEXT:-524288}
+KV_POOL=${KV_POOL:-$CONTEXT}
+if (( KV_POOL < CONTEXT )); then KV_POOL=$CONTEXT; fi
+CTX_ARGS=()
+if (( CONTEXT >= 1048576 )); then
+  SEQ_LEN=$((CONTEXT + 2))
+  export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
+  CTX_ARGS=(--json-model-override-args "{\"max_position_embeddings\":$((CONTEXT + 512))}")
+else
+  SEQ_LEN=$CONTEXT
+  export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=0
+fi
+TOKEN_POOL=$((KV_POOL >= 1048576 ? KV_POOL + 512 : KV_POOL))
 exec $D/env/bin/python -m sglang.launch_server --model-path $M --served-model-name DeepSeek-V4.1-Flash-1017 \
   --host 127.0.0.1 --port ${PORT:-18190} --tp-size 1 --trust-remote-code --skip-server-warmup \
   --max-running-requests 4 --chunked-prefill-size $BATCH --max-prefill-tokens $BATCH \
-  --context-length ${CONTEXT:-524288} --max-total-tokens ${KV_POOL:-${CONTEXT:-524288}} --mem-fraction-static ${MEM:-0.85} \
+  --context-length "$SEQ_LEN" --max-total-tokens "$TOKEN_POOL" "${CTX_ARGS[@]}" --mem-fraction-static ${MEM:-0.85} \
   --disable-shared-experts-fusion --cuda-graph-backend-prefill disabled --cuda-graph-backend-decode full \
   --fp8-gemm-backend ${FP8_GEMM:-flashinfer_cutlass} \
   --enable-decoder-swa-bounded-replay --enable-deepseek-v4-fp4-indexer \

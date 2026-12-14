@@ -178,7 +178,24 @@ alive('two aborts in flight')
 for t in threads:
     t.join()
 # 4. requests to refuse
-refused('prompt longer than the context (about 700K tokens)', dict(model=model, max_tokens=16, messages=user(text(2_800_000))))
+def _server_max_ctx():
+    try:
+        c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+        c.request('GET', '/v1/models')
+        r = c.getresponse()
+        data = json.loads(r.read())
+        c.close()
+        for m in data.get('data', []):
+            if m.get('max_model_len'):
+                return int(m['max_model_len'])
+    except Exception:
+        pass
+    return 524288
+_max_ctx = _server_max_ctx()
+_over_chars = max(2_800_000, int(_max_ctx * 5.2))
+while len(CORPUS) < _over_chars + 100_000:
+    CORPUS += '\n\n' + CORPUS
+refused(f'prompt longer than the context (>{_max_ctx // 1024}K tokens)', dict(model=model, max_tokens=16, messages=user(text(_over_chars))))
 alive('too long a prompt')
 refused('max_tokens 10^9', dict(model=model, max_tokens=10**9, messages=user('Say hi.')), expect=(200, 400))
 refused('temperature -1', dict(model=model, max_tokens=8, temperature=-1, messages=user('Say hi.')))

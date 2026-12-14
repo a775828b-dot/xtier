@@ -14,7 +14,7 @@
 
 ## 单卡
 
-| 显卡 | Inkling-2-Small | Hunyuan-4-Flash NVFP4 | Qwen3.8 Flash Next | GLM-5.3 Flash | DeepSeek V4.1 Flash 1017 | 说明 |
+| 显卡 | Inkling-2-Small | Hunyuan-4-Flash NVFP4 | Qwen3.8 Flash Next | GLM-5.3 Flash | DeepSeek V4.1 Flash 1214 / 1017 | 说明 |
 |---|---|---|---|---|---|---|
 | RTX PRO 5000 72 GB（SM120） | 整模型（含 DSpark + 多模态） | 整模型（含 DFly2） | 整模型 | 整模型 | 整模型 | 开发和测速平台，主力模型每个版本回归 |
 | RTX PRO 6000 Blackwell 96 GB（SM120） | 未验证 | 未验证 | 整模型（含 MTP） | 未验证 | 未验证 | Colab G4 实测（48T EPYC AVX-512）：320 槽 + NVMe PLE，MTP=0/1 照抄均 0/8，全量免模型单测通过 |
@@ -32,7 +32,7 @@ MiniMax-M3.1-Flash 只在 RTX PRO 5000 上跑过整模型，用 SGLang 的 M3.1 
 
 ## 多卡
 
-| 模式 | 硬件 | Qwen3.8 Flash Next | GLM-5.3 Flash | DeepSeek V4.1 Flash 1017 |
+| 模式 | 硬件 | Qwen3.8 Flash Next | GLM-5.3 Flash | DeepSeek V4.1 Flash 1214 / 1017 |
 |---|---|---|---|---|
 | 张量并行 `TP=2` | 2× RTX 3090 | 整模型 | 前 8 层截层 | 只做过 CPU 模拟 |
 | 张量并行 `TP=2` | 2× RTX 4090 | 整模型 | 未验证 | 未验证 |
@@ -72,17 +72,17 @@ MiniMax-M3.1-Flash 只在 RTX PRO 5000 上跑过整模型，用 SGLang 的 M3.1 
 | 未命中专家 GPU 代算 | 三个模型能跑；本机反而变慢，弱 CPU 只模拟过（8 线程 +6–7%） | 关 |
 | 投机解码 | DeepSeek DSpark、GLM EAGLE、Qwen MTP，都是整模型 | 启动台按模型 |
 
-## v0.1.16 的测试环境
+## v0.2.0 的测试环境
 
-SGLang 跟到 main `58859cd81a`（较 `4f705e351b` 推进 488 个提交，核心依赖零变更：`torch 2.14.1+cu130`、CUDA `13.0.3`、`flashinfer-python 0.7.5.post1`、`sglang-kernel 0.4.11`、`sgl-deep-gemm 0.2.9`、`sgl-flash-mla 1.0.5`、`sgl-deepseek-recipe 0.2.2`、`sgl-fa3 0.1.0`、`xgrammar 0.2.9` 全部保持不变），详见[跟进记录](reports/2026-12-07-sglang-58859cd.md)。
+SGLang 跟到 main `22cc4c02cb`（较 `58859cd81a` 推进 464 个提交，零 SGLang 源码补丁；核心依赖更新至 `torch 2.15.0`、`triton 3.9.0`、`flashinfer-python 0.7.7`、`nvidia-cudnn-frontend 1.35.1`、`sglang-kernel 0.4.12`、`sgl-deep-gemm 0.3.0`、`sgl-deepseek-recipe 0.2.3`），并正式验证 **DeepSeek V4.1 Flash 1214（单会话 1M）**，详见[发版报告](reports/2026-12-15-v0.2.0-sglang-22cc4c0.md)。
 
 | 项目 | 版本 |
 |---|---|
-| SGLang | main `58859cd81a`（2026-12-06） |
+| SGLang | main `22cc4c02cb`（2026-12-14） |
 | Python | 3.12.3 |
-| PyTorch | 2.14.1+cu130（CUDA 13.0） |
-| FlashInfer | 0.7.5.post1 |
-| Triton | 3.8.0 |
+| PyTorch | 2.15.0（CUDA 13.0） |
+| FlashInfer | 0.7.7 |
+| Triton | 3.9.0 |
 | transformers | 5.19.0 |
 | 其他 Python 包 | [constraints.txt](../constraints.txt) |
 | 驱动 | NVIDIA 595.99.02（CUDA 13.0 要 580 以上） |
@@ -93,6 +93,6 @@ SGLang 跟到 main `58859cd81a`（较 `4f705e351b` 推进 488 个提交，核心
 |---|---|---|
 | Inkling-2-Small | `thinkingmachines/Inkling-2-Small` | 本地权重（40 NVFP4 + 8 MXFP8 MoE + ViT + 5 层 DSpark） |
 | Hunyuan-4-Flash NVFP4 | `atakans/Hy4-flash-NVFP4` | 本地权重（NVFP4 + DFly2 + Engram） |
-| DeepSeek V4.1 Flash 1017 | `deepseek-ai/DeepSeek-V4.1-Flash-1017` | `1bae0e108899` |
+| DeepSeek V4.1 Flash 1214 / 1017 | `deepseek-ai/DeepSeek-V4.1-Flash-1214` / `1017` | 1214 本地完整权重（48 分片，96,085 keys，支持单会话 1M）/ 1017 `1bae0e108899` |
 | GLM-5.3 Flash | `LibertAIDAI/GLM-5.3-Flash-NVFP4` | `11d73216cd63` |
 | Qwen3.8 Flash Next | `lovedheart/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4` | `f748827507ec` |

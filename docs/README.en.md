@@ -4,7 +4,7 @@
 
 **Cross-tier CPU/GPU hybrid MoE inference for [SGLang](https://github.com/sgl-project/sglang).** XTier is a zero-patch plugin for upstream SGLang (`main`): hot MoE experts live in GPU VRAM, the rest in host DRAM with adaptive scheduling, while NVMe holds large embedding tables (DeepSeek Engram, Qwen PLE) or optional cold-expert tails.
 
-**Status: early development** ([plan](PLAN.md)). Inkling-2-Small, Hunyuan-4-Flash NVFP4, DeepSeek V4.1 Flash 1017, Qwen3.8 Flash Next and GLM-5.3 Flash run on upstream SGLang `main`; MiniMax-M3.1-Flash is paused.
+**Status: early development** ([plan](PLAN.md)). Inkling-2-Small, Hunyuan-4-Flash NVFP4, DeepSeek V4.1 Flash 1214 / 1017, Qwen3.8 Flash Next and GLM-5.3 Flash run on upstream SGLang `main`; MiniMax-M3.1-Flash is paused.
 
 - **Zero SGLang source patches**: attaches via official plugin hooks with startup self-checks.
 - **Model-agnostic core**: wraps standard `FusedMoE` quantized layers (NVFP4 / MXFP4 / MXFP8).
@@ -33,7 +33,7 @@ bench/         Acceptance benchmarks (PPL, verbatim copy, agent_bench, context &
 See [Quick start](quickstart.en.md) for a full setup. With an existing SGLang environment:
 
 ```bash
-git -C /path/to/sglang checkout 58859cd81a      # tested upstream SGLang main (2026-12-06)
+git -C /path/to/sglang checkout 22cc4c02cb      # tested upstream SGLang main (2026-12-14)
 SGLANG_BUILD_RUST_EXTS=none pip install -e /path/to/sglang/python
 tools/build_engine.sh /path/to/site-packages/nvidia/cu13
 pip install --no-deps -e .
@@ -47,7 +47,7 @@ python -m xtier.console --port 8080
 |---|---|---|
 | Inkling-2-Small (594B / 17B, multimodal) | `inkling2` | Runs on `main` (512K / 2-conc, 5-layer DSpark + 23-layer ViT): NVFP4 KV (6.75 GiB), 64K single-chunk prefill, lossless DSpark truncation, default Plan A+ (2% cold tail). [Report (ZH)](reports/2026-11-25-inkling2-small.md) |
 | Hunyuan-4-Flash NVFP4 | `hy4_flash` | Runs on `main` (1M context / 4-conc, native 5-layer DFly2): hybrid SWA+DSA NVFP4 KV (7.95 GB), FP8 IndexPool, NVMe Engram, 0/4 copy errors |
-| DeepSeek V4.1 Flash 1017 | `deepseek_v4` | Runs on `main` (512K / 4-conc, 1M KV pool, DSpark + Recall): NVMe Engram, 43-layer FP8 `wo_a`, 24-token weight reuse, 500K prefill >9,000 tok/s |
+| DeepSeek V4.1 Flash 1214 / 1017 | `deepseek_v4` | Runs on `main` (512K / 4-conc, 1M KV pool, DSpark + Recall): NVMe Engram, 43-layer FP8 `wo_a`, 24-token weight reuse, 500K prefill >9,000 tok/s |
 | Qwen3.8 Flash Next | `qwen4_exp` | Runs on `main` (512K, MTP): NVFP4 KV + auto planner layout, NVMe PLE, production-grade accuracy |
 | GLM-5.3 Flash | `glm5_next` | Runs on `main` (512K, EAGLE): FP8 dense layers, hot-vocab rejection sampling, elastic slots (+22% decode) |
 | MiniMax-M3.1-Flash | `minimax_m3` | **Paused** (2026-10-26, SGLang PR #45925 branch) |
@@ -74,7 +74,7 @@ All benchmarks and regressions below were measured on this single-node host:
 | CPU | 2× AMD EPYC 9334 (64 cores / 128 threads total, Zen 4, AVX-512 BF16, 8-NUMA NPS4) |
 | Memory | 384 GiB DDR5 (24-channel, 377 GiB usable) |
 | Storage | 4× Samsung 9100 PRO 1 TB (PCIe 5.0 NVMe, cold/model pool) · 2× Optane P5800X 400 GB U.2 (embedding tables) · 1× 990 PRO 1 TB |
-| OS & Stack | Ubuntu 24.04.4 LTS (Linux 7.0) · NVIDIA 595.99.02 · CUDA 13.0 · PyTorch 2.14.1 · SGLang main `58859cd81a` |
+| OS & Stack | Ubuntu 24.04.4 LTS (Linux 7.0) · NVIDIA 595.99.02 · CUDA 13.0 · PyTorch 2.15.0 · Triton 3.9.0 · FlashInfer 0.7.7 · SGLang main `22cc4c02cb` |
 
 ## Speed
 
@@ -102,19 +102,20 @@ Packs vs baseline: **2.41× / 2.07×** faster 64K / 256K prefill, **+56% / +89%*
 
 In-graph DFly2 Universal Recall (`908` tokens landed), copy `0/4` (299–306 tok/s at conc=2), 100% lossless PPL, 0 OOM retries at 876K.
 
-### DeepSeek V4.1 Flash 1017
+### DeepSeek V4.1 Flash 1214 / 1017
 
-2-round [agent_bench.py](../bench/agent_bench.py) 64K→500K coding agent (packs measured 2026-11-28 `v0.1.14` on SGLang `4ce41378f9`, `48K / 37 slots + in-place mHC + 1.6 GiB torch allocator guard + Universal Recall`):
+2-round [agent_bench.py](../bench/agent_bench.py) 64K→500K coding agent (measured 2026-12-15 `v0.2.0` on SGLang `22cc4c02cb` with **`DeepSeek-V4.1-Flash-1214`**, console default **1M single-session**, `48K / 37 slots`, elastic cache + Universal Recall + 100G NVMe KV + zero-seed W-TinyLFU + 2 MiB THP/NUMA + Elastic SMT):
 
-| DSpark | Round | Cold prefill 64K | Cold prefill 500K | Decode (long replies) | Acceptance | Per step |
+| DSpark | Round | Cold prefill 64K | Cold prefill 500K | Decode (all / long) | Acceptance | Per step |
 |---|:-:|---:|---:|---:|---:|---:|
-| **XTier + packs** | 1 | 3,126* | **8,948** | 152.3 | 4.57 | 30.0 ms |
-|  | 2 | **8,024** | **9,103** | **158.0** | **4.65** | **29.4 ms** |
-| **XTier + packs, 4 concurrent agg** | — | — | — | **268** | 3.40 | 51.0 ms |
-| Baseline (packs off) | 1 | 3,318 | 3,627 | 65.5 | 3.25 | 50.9 ms |
+| **XTier + packs (1214 · 1M)** | 1 | 5,306* | **9,166** | **169.7** / 156.3 | **4.91** / 4.81 | **29.0 ms** |
+|  | 2 | **7,630** | **9,199** | **160.5** / 142.7 | 4.65 / 4.41 | **29.0 ms** |
+| **XTier + packs (1214 · conc)** | c=1/2/4 | — | — | **146.5 / 193.6 / 197.5** (short c=4 net **235.9**) | — | — |
+| Baseline (packs off, 1017) | 1 | 3,318 | 3,627 | — / 65.5 | 3.25 | 50.9 ms |
 
-*\*Round 1 64K includes first-request JIT/CUTLASS compile (`--skip-server-warmup`); 256K–500K in R1 reach `8,889–8,973`, and warm R2 hits `8,024` at 64K and `9,082 / 9,096 / 9,103 tok/s` at 256K / 384K / 500K.*
-Packs vs baseline: **42%** faster per step, **+142% / +151%** faster warm 64K / 500K cold prefill (100% lossless PPL 3.6304, 0 body copy errors); all 169 requests jump to **174.0 tok/s** (accept 4.81, **27.6 ms/step**, up from 163.9 tok/s / 28.9 ms), peak VRAM across full 500K stays at **69.52 GiB** (`1.60 GiB` usable free, 0 allocator OOM warnings); 2-way 187.2–195.8 tok/s, 4-way rewrite/edit 332–382 tok/s. See [9K+ prefill report](reports/2026-11-19-lossless-9k-prefill.md) and [Recall report](reports/2026-11-18-lossless-prefill-recall.md).
+*\*Round 1 64K includes first-shape kernel compile; R1 256K / 384K / 500K hit `8,859 / 9,127 / 9,166 tok/s`, R2 hits **`9,075 / 9,245 / 9,199 tok/s`**, and all 149 requests across 2 rounds average **`165.5 tok/s`** (`accept 4.79`, `29.0 ms/step`).*
+- **Long-context & 1M single-session (`context_speed.py`, zero-seed 1214)**: 64K cached read **`65,699 tok/s`** (TTFT `1.0 s`); **520K cold prefill `9,907 tok/s`** (`52.5 s`, decode **`107.5–123.7 tok/s`**); **950K single-session (1M window) PASS** at **`69.8 GiB`** peak VRAM (0 OOM, decode **`73.5 tok/s`**, `38.1 ms/step`); host `AnonHugePages = 288.3 GiB`, **`Swap = 0 kB`**, cold boot `147.3 s`, clean stop `15.6–19.7 s`.
+- **Optional 64K single-chunk (`BATCH=65536 / 27 base slots`)**: exact `64,030`-tok single-chunk cold prefill **`9,573 tok/s` (1214) / `9,740 tok/s` (1017)** (`10,073 tok/s` kernel chunk), `500K` cold **`9,360–9,433 tok/s`** (`70.6–71.0 GiB`, 0 OOM). Accuracy: copy 1/2/4-way & post-abuse ALL **`0/8`**, 6×4096 PPL **`1.20903`**, 4-way JPEG **`4/4` `3.06 s`**. See [v0.2.0 report (ZH)](reports/2026-12-15-v0.2.0-sglang-22cc4c0.md).
 
 ### Qwen3.8 Flash Next
 
@@ -158,11 +159,11 @@ When multi-session switching or concurrency overflows the GPU KV pool, XTier sup
 
 ## Recent changes
 
-- **2026-12-07 (v0.1.16)**: tracks upstream SGLang main `58859cd81a` (488 commits after `4f705e351b`, zero core dependency changes) and bundles post-v0.1.15 core improvements and community PRs: (1) **`RowStore` 4-way W-TinyLFU + Doorkeeper & prefetch pinning, `kvstore` `TP >= 1` per-rank sharding & optional zero-VRAM `2-Byte Shuffle + LZ4` lossless compression, `dspark_online` online step-cost calibration, `thinking_grammar` open-thinking-span mask elision, and `mhc_sm120` startup autotune peak VRAM cut from `22.25 → 9.35 GB`** (`eb335fe`); (2) **model-pack decoupling, unified `kernels.gated_act`, `XTIER_RECALL_*` env convergence, and retiring `TOKEN_SYNC`/`JIT_DEPS`** (`1f1765c`); (3) **community PRs #24** (cross-rank TP `recall_hot` CPU broadcast for compact verify budget), **#25** (CMake `-DXTIER_BUILD_KVSTORE=OFF` option), and **#26** (serialized console start/stop lifecycle and pre-stop validation). Zero-patch upstream adaptations: `is_draft_moe_model()` in planner (#55054), `build_verify_grammar_mask`, 3-tuple parallel tokenization, `DFlyWorkerV2._accept` keyword signature, `Inkling2Attention` `self.kvqr` reorder & `moe_a2a_backend`, `EngramEmbedding._offload_backend`, Recall `output_emitted`, and `kvstore/bridge` `RuntimeError` fallback. Verified across Tier 0/1 (50+18 checks), full Tier 3 on DS4.1 (520K cold prefill **9,799 tok/s**) / GLM-5.3 / Inkling-2, Tier 2 fast-track on Hy4-Flash / Qwen3.8, SM86 emulation, and clean checkout rehearsal. [Report (ZH)](reports/2026-12-07-sglang-58859cd.md)
+- **2026-12-15 (v0.2.0)**: **full DeepSeek V4.1 Flash 1214 + single-session 1M context support**, tracks upstream SGLang main `22cc4c02cb` (+464 commits; `torch 2.15.0`, `triton 3.9.0`, `flashinfer-python 0.7.7`, `sglang-kernel 0.4.12`, `sgl-deep-gemm 0.3.0`; zero SGLang patches), merges community **PR #27** (2× RTX PRO 6000 Blackwell TP=2), and ships a comprehensive **model-agnostic performance upgrade**: (1) **2 MiB THP + NUMA Node-0 isolation** (`MADV_HUGEPAGE` + `MPOL_INTERLEAVE 0xFE`, `288.3 GiB AnonHugePages`, `0 kB Swap`, clean stop `53.7 → 15.6 s`); (2) **CPU engine ZMM spill fix + `SeqCst` zero-`FUTEX_WAKE` steady decode + zero-wakeup-loss `64↔112` Elastic SMT** (`XTIER_ELASTIC_SMT=1`, 0 TSan/ASan/UBSan reports); (3) **decoupled elastic VRAM predictor** (eliminating spurious full releases on 40K+ cached follow-ups, T2 TTFT `21.0 → 1.18 s`); (4) **W-TinyLFU churn-resistant eviction + Socket-0 `8×18 MiB` THP coalesced DMA staging ring** (**6.5×** fewer swaps, zero-seed 1214 converges to `61.4%` hit / `436 µs`); (5) **pure 256-bit YMM NVFP4 decode microkernel** (`XTIER_NVFP4_YMM=1`), **DS4.1 1M RoPE extension & optional 64K single-chunk prefill**, **5-step boot warmup** (`bm=64` cached-extend + elastic pre-growth, first-req TTFT `2.66 → 0.35 s`), and **console HTTP/1.1 Keep-Alive + `TCP_NODELAY`**. Verified across Tier 0/1 (43+11 checks), TSan/ASan, Tier 2 fast-track (Hy4-Flash / Qwen3.8), full Tier 3 on DS4.1-1214 1M (520K **`9,907 tok/s`**, 950K single-session `69.8 GiB` 0 OOM, copy `0/8`, 1M `abuse_test` `44/44`, `2^31`/`2^32` wrap, SM86 emulation), and clean checkout rehearsal. [Report (ZH)](reports/2026-12-15-v0.2.0-sglang-22cc4c0.md)
+- **2026-12-07 (v0.1.16)**: tracks upstream SGLang main `22cc4c02cb` (488 commits after `4f705e351b`, zero core dependency changes) and bundles post-v0.1.15 core improvements and community PRs: (1) **`RowStore` 4-way W-TinyLFU + Doorkeeper & prefetch pinning, `kvstore` `TP >= 1` per-rank sharding & optional zero-VRAM `2-Byte Shuffle + LZ4` lossless compression, `dspark_online` online step-cost calibration, `thinking_grammar` open-thinking-span mask elision, and `mhc_sm120` startup autotune peak VRAM cut from `22.25 → 9.35 GB`** (`eb335fe`); (2) **model-pack decoupling, unified `kernels.gated_act`, `XTIER_RECALL_*` env convergence, and retiring `TOKEN_SYNC`/`JIT_DEPS`** (`1f1765c`); (3) **community PRs #24** (cross-rank TP `recall_hot` CPU broadcast for compact verify budget), **#25** (CMake `-DXTIER_BUILD_KVSTORE=OFF` option), and **#26** (serialized console start/stop lifecycle and pre-stop validation). Zero-patch upstream adaptations: `is_draft_moe_model()` in planner (#55054), `build_verify_grammar_mask`, 3-tuple parallel tokenization, `DFlyWorkerV2._accept` keyword signature, `Inkling2Attention` `self.kvqr` reorder & `moe_a2a_backend`, `EngramEmbedding._offload_backend`, Recall `output_emitted`, and `kvstore/bridge` `RuntimeError` fallback. Verified across Tier 0/1 (50+18 checks), full Tier 3 on DS4.1 (520K cold prefill **9,799 tok/s**) / GLM-5.3 / Inkling-2, Tier 2 fast-track on Hy4-Flash / Qwen3.8, SM86 emulation, and clean checkout rehearsal. [Report (ZH)](reports/2026-12-07-sglang-58859cd.md)
 - **2026-12-02 (v0.1.15)**: tracks upstream SGLang main `4f705e351b` (708 commits after `4ce41378f9`; updates `flashinfer-python 0.7.5.post1`, `sgl-deepseek-recipe 0.2.2`, `xgrammar 0.2.9`) and bundles the **DeepSeek V4.1 SM120 fused MXFP4 DSA indexer** (520K cold prefill **9,409 tok/s**, 520K decode **29.41 ms/step**, round-1 `agent_bench` **191.4 tok/s**), **host pin budget guard + cold-store `flock`/CRC validation + single-NUMA 4-drive striping**, and the community **2× L20 TP=2 console card** (#21). Zero-patch upstream adaptations: refactors `hy4_flash/dfly.py` to hook upstream builtin `HYV4FlashDFly`/`DFlyWorkerV2` (-1,250 lines, including a forward-compatible workaround for upstream's missing `sampling_params_pool` kwarg), retires upstreamed `FlashIndexPool._select` and `Inkling2VisionAttention` hooks, and adapts `Inkling2Attention` `ModuleList`, `Inkling2Experts` attributes, `Qwen4Exp` `tokens_per_seq`/`in_graph`, and Universal Recall `facts.all_greedy`. Verified across all 36 Tier 0/1 checks, full Tier 3 on DS4.1 / Hy4-Flash / Inkling-2, Tier 2 fast-track on Qwen3.8 / GLM-5.3, SM86 emulation, and clean checkout rehearsal. [Report (ZH)](reports/2026-12-02-sglang-4f705e3.md)
 - **2026-11-28 (v0.1.14)**: (1) **Universal Context Recall & zero-sync GPU `propose_after`** (`xtier/packs/speculative/recall/`): refactors Recall out of `deepseek_v4` into a shared subsystem serving all three speculative worker families (DSpark / EAGLE / in-graph DFly2), enabled by default (`XTIER_RECALL=1`) across Qwen3.8, GLM-5.3, Hy4-Flash, Inkling-2, MiniMax, and DS4.1 with 100% lossless target verification; (2) **DeepSeek V4.1 mHC prefill in-place writeback & dual VRAM guard**: adds fused Triton `mhc_post_combine_norm_prefill_inplace` (`XTIER_DS_MHC_INPLACE=1`, saving `1.56 GiB` live 48K peak), fixes `xtier/cache/elastic.py` monotonic predict lower-bound cliff, and adds a `0.009 ms` dynamic PyTorch allocator cap (`XTIER_CACHE_ELASTIC_TORCH_GUARD_GIB=1.6`, auto-relaxed on true OOM), raising DS4.1 defaults from `48K/35, 32K/43` to `48K/37, 32K/44` while keeping full-500K peak at `69.52 GiB` (`1.60 GiB` usable free, 0 OOM warnings); (3) **300W official benchmark refresh**: DS4.1 `agent_bench` all 169 requests `163.9 → 174.0 tok/s` (`27.6 ms/step`, R2 long `158.0`, 64K/500K prefill `8,024 / 9,103`), GLM-5.3 long replies `97.6 → 101.0 tok/s` (all `105.5`), Inkling-2 `bs=2` `78.4 → 81.1` (steady `89.8`) & warm agent `73.6 tok/s`, Hy4-Flash `bs=4` `186.8–190.4 → 194.4` (steady `225.5`).
 - **2026-11-28 (v0.1.13)**: adds three zero-patch SGLang stability & cold-start fixes: (1) HiCache mixed device/host prefix promise guard under `XTIER_KV_OFFLOAD=1` (counts only evicted nodes and pins Python `TreeCore` until upstream fixes Rust `full.rs`); (2) SWA radix full-span insert fix (`SWAComponent.prepare_for_caching_req`) preventing prefix-cache freeze after partial SWA-less matches; (3) startup eager draft-step kernel and cloned-buffer QSA draft-graph metadata prewarm (`XTIER_DRAFT_PREWARM=1` default, eliminating first-step ~500 ms `cuModuleLoadData` stalls and TP>1 deadlocks).
-- **2026-11-26 (v0.1.12)**: bug fixes.
 
 Earlier releases and full technical notes: [docs/changelog.md](docs/changelog.md) (ZH).
 

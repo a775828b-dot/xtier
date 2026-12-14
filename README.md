@@ -4,7 +4,7 @@
 
 XTier 是官方 [SGLang](https://github.com/sgl-project/sglang) 的插件（跟 `main` 分支），做 CPU/GPU 分层 MoE 推理：热专家常驻显存、其余放内存并按热度自适应调度；NVMe 只放大嵌入表（DeepSeek Engram、Qwen PLE）或可选的冷专家尾池。
 
-**状态：早期开发**（[工作计划](docs/PLAN.md)）。Inkling-2-Small、Hunyuan-4-Flash NVFP4、DeepSeek V4.1 Flash 1017、Qwen3.8 Flash Next、GLM-5.3 Flash 跑在官方 SGLang `main` 上；MiniMax-M3.1-Flash 已暂停开发。
+**状态：早期开发**（[工作计划](docs/PLAN.md)）。Inkling-2-Small、Hunyuan-4-Flash NVFP4、DeepSeek V4.1 Flash 1214 / 1017、Qwen3.8 Flash Next、GLM-5.3 Flash 跑在官方 SGLang `main` 上；MiniMax-M3.1-Flash 已暂停开发。
 
 - **不改 SGLang 源码**：通过官方插件钩子接管混合推理入口，加载后自检接管状态。
 - **与模型无关**：包装官方 `FusedMoE` 量化方法，标准 MoE 模型（NVFP4 / MXFP4 / MXFP8）装上即可跑。
@@ -33,7 +33,7 @@ bench/         验收脚本（PPL、照抄、agent_bench、上下文与并发测
 完整部署见[快速开始](docs/quickstart.md)。已有 SGLang 环境时：
 
 ```bash
-git -C /path/to/sglang checkout 58859cd81a      # 测试过的官方 SGLang main（2026-12-06）
+git -C /path/to/sglang checkout 22cc4c02cb      # 测试过的官方 SGLang main（2026-12-14）
 SGLANG_BUILD_RUST_EXTS=none pip install -e /path/to/sglang/python
 tools/build_engine.sh /path/to/site-packages/nvidia/cu13   # 编译 CPU 引擎与信箱库
 pip install --no-deps -e .                      # 注册插件入口 sglang.srt.plugins: xtier
@@ -51,7 +51,7 @@ python -m xtier.console --port 8080             # 打开启动台（或直接运
 |---|---|---|
 | Inkling-2-Small（594B / 17B，多模态） | `inkling2` | 官方 `main` 跑通（512K / 2 并发，5 层 DSpark + 23 层 ViT）：NVFP4 KV（6.75 GiB）、64K 单块预填、DSpark 在线截断，默认方案 A+（2% 冷尾）[报告](docs/reports/2026-11-25-inkling2-small.md) |
 | Hunyuan-4-Flash NVFP4 | `hy4_flash` | 官方 `main` 跑通（1M 上下文 / 4 并发，原生 5 层 DFly2）：混合 SWA+DSA NVFP4 KV（7.95 GB）、FP8 IndexPool、Engram 放 NVMe，照抄 0 错 |
-| DeepSeek V4.1 Flash 1017 | `deepseek_v4` | 官方 `main` 跑通（512K / 4 并发，1M KV 池，DSpark + Recall）：Engram 放 NVMe、43 层 FP8 `wo_a`、24-token 权重复用、500K 预填破 9,000 tok/s |
+| DeepSeek V4.1 Flash 1214 / 1017 | `deepseek_v4` | 官方 `main` 跑通（**单会话 1M** / 4 并发，1M KV 池，DSpark + Recall）：支持最新 **1214** 与 1017，Engram 放 NVMe、可选 64K 单块预填、520K 冷预填 **9,907 tok/s**、950K 单会话零 OOM |
 | Qwen3.8 Flash Next | `qwen4_exp` | 官方 `main` 跑通（512K，MTP）：NVFP4 KV + 自动规划布局、PLE 放 NVMe，精度与生产一致 |
 | GLM-5.3 Flash | `glm5_next` | 官方 `main` 跑通（512K，EAGLE）：FP8 权重、热词表拒绝采样、弹性热槽，长回复每步快 22% |
 | MiniMax-M3.1-Flash | `minimax_m3` | **暂停开发**（2026-10-26，SGLang PR #45925 分支，代码与卡片保留） |
@@ -78,7 +78,7 @@ python -m xtier.console --port 8080             # 打开启动台（或直接运
 | CPU | 2× AMD EPYC 9334（共 64 核 128 线程，Zen 4，AVX-512 BF16，8-NUMA NPS4） |
 | 内存 | 384 GiB DDR5（24 通道，系统可用 377 GiB） |
 | 存储 | 4× Samsung 9100 PRO 1 TB（PCIe 5.0 NVMe，冷专家/模型池）· 2× Optane P5800X 400 GB U.2（大嵌入表）· 1× 990 PRO 1 TB |
-| 系统与软件 | Ubuntu 24.04.4 LTS（Linux 7.0）· NVIDIA 595.99.02 · CUDA 13.0 · PyTorch 2.14.1 · SGLang main `58859cd81a` |
+| 系统与软件 | Ubuntu 24.04.4 LTS（Linux 7.0）· NVIDIA 595.99.02 · CUDA 13.0 · PyTorch 2.15.0 · Triton 3.9.0 · FlashInfer 0.7.7 · SGLang main `22cc4c02cb` |
 
 ## 测速
 
@@ -106,19 +106,20 @@ python -m xtier.console --port 8080             # 打开启动台（或直接运
 
 DFly2 图内融合通用 Recall（落地 908 token），照抄 `0/4` 差（双路达 299–306 tok/s），PPL 100% 无损，876K 缓存 decode 零 OOM 重试。
 
-### DeepSeek V4.1 Flash 1017
+### DeepSeek V4.1 Flash 1214 / 1017
 
-[agent_bench.py](bench/agent_bench.py) 两轮 64K→500K 编码代理（加速包行测于 2026-11-28 `v0.1.14` / SGLang `4ce41378f9`，`48K / 37 槽 + mHC 原地写回 + 1.6 GiB 分配器水位墙 + 通用 Recall`）：
+[agent_bench.py](bench/agent_bench.py) 两轮 64K→500K 编码代理（加速包行重测于 2026-12-15 `v0.2.0` / SGLang `22cc4c02cb` / **`DeepSeek-V4.1-Flash-1214`**，启动台默认 **单会话 1M**、`48K / 37 槽`、弹性热专家 + 通用 Recall + 100G NVMe KV + 零种子 W-TinyLFU + 2 MiB THP/NUMA + 弹性 SMT）：
 
-| DSpark | 轮 | 冷 prefill 64K | 冷 prefill 500K | decode（长回复） | 接受长度 | 每步 |
+| DSpark | 轮 | 冷 prefill 64K | 冷 prefill 500K | decode（全部 / 长回复） | 接受长度 | 每步 |
 |---|:-:|---:|---:|---:|---:|---:|
-| **XTier + 加速包** | 1 | 3,126* | **8,948** | 152.3 | 4.57 | 30.0 ms |
-|  | 2 | **8,024** | **9,103** | **158.0** | **4.65** | **29.4 ms** |
-| **XTier + 加速包，4 并发合计** | — | — | — | **268** | 3.40 | 51.0 ms |
-| 基线（关加速包） | 1 | 3,318 | 3,627 | 65.5 | 3.25 | 50.9 ms |
+| **XTier + 加速包（1214 · 1M）** | 1 | 5,306* | **9,166** | **169.7** / 156.3 | **4.91** / 4.81 | **29.0 ms** |
+|  | 2 | **7,630** | **9,199** | **160.5** / 142.7 | 4.65 / 4.41 | **29.0 ms** |
+| **XTier + 加速包（1214 · 并发）** | c=1/2/4 | — | — | **146.5 / 193.6 / 197.5**（短句 c=4 净解 **235.9**） | — | — |
+| 基线（关加速包，1017） | 1 | 3,318 | 3,627 | — / 65.5 | 3.25 | 50.9 ms |
 
-*\*第 1 轮 64K 含 `--skip-server-warmup` 首次内核编译，同轮 256K–500K 为 `8,889–8,973 tok/s`，第 2 轮稳态 64K 破八千（`8,024`）、256K / 384K / 500K 全线破九千（`9,082 / 9,096 / 9,103 tok/s`）。*
-加速包对基线：长回复每步快 **42%**，稳态 64K / 500K 冷 prefill 快 **142% / 151%**（100% 无损，PPL 3.6304，照抄正文 0 错）；含工具调用全部 169 请求合计 decode 跃升至 **174.0 tok/s**（接受长度 4.81，每步 **27.6 ms**，旧版 163.9 tok/s / 28.9 ms），全程 500K 显存峰值稳守 **69.52 GiB**（真实可用余量 `1.60 GiB`，0 次 PyTorch OOM 告警），2 并发新写 187.2–195.8 tok/s，4 并发改写/编辑达 332–382 tok/s。详见 [9K+ 无损预填报告](docs/reports/2026-11-19-lossless-9k-prefill.md) 与 [Recall 报告](docs/reports/2026-11-18-lossless-prefill-recall.md)。
+*\*第 1 轮 64K 含新长度首次核编译，同轮 256K / 384K / 500K 达 `8,859 / 9,127 / 9,166 tok/s`，第 2 轮 256K / 384K / 500K 达 **`9,075 / 9,245 / 9,199 tok/s`**；两轮 149 请求合计 decode **`165.5 tok/s`**（`accept 4.79`、`29.0 ms/步`，`384k` 会话 `188.4 tok/s`，`500k` 首轮 `235.9 tok/s`）。*
+- **长上下文与单会话 1M 实测**（`context_speed.py`，1214 零种子）：64K 缓存读回 **`65,699 tok/s`**（TTFT `1.0 s`）；**520K 冷预填 `9,907 tok/s`**（`52.5 s`，稳态解码 **`107.5–123.7 tok/s`**）；**单会话 950K（1M 满窗）一次通过**，峰值显存仅 **`69.8 GiB`**（零 OOM，稳态解码 **`73.5 tok/s`**、`38.1 ms/步`）；全程宿主 `AnonHugePages = 288.3 GiB`、**`Swap = 0 kB`**，冷启 `147.3 s`（零占用 5 分片草稿目录），停服 `15.6–19.7 s`。
+- **可选 64K 单块分块（`BATCH=65536 / 27 基础槽`）**：精确 `64,030` tok 单块冷预填 **`9,573 tok/s`（1214）/ `9,740 tok/s`（1017）**（65,536 内核单块 **`10,073 tok/s`**），`500K` 冷预填 **`9,360–9,433 tok/s`**（`70.6–71.0 GiB` 零 OOM）。精度：1/2/4 路与异常压测后照抄全 **`0/8` 差**，`6×4096` PPL **`1.20903`**，4 路多模态高分图 **`4/4` `3.06 s`**。详见 [v0.2.0 发版报告](docs/reports/2026-12-15-v0.2.0-sglang-22cc4c0.md)。
 
 ### Qwen3.8 Flash Next
 
@@ -162,11 +163,11 @@ SGLang M3.1 分支（PR #45925），64K 会话加速包对比官方代码 + 必�
 
 ## 版本更新
 
+- **2026-12-15（v0.2.0）**：**全面支持 DeepSeek V4.1 Flash 1214 与单会话 1M 上下文**、跟进官方 SGLang main `22cc4c02cb`（+464 提交，升级 `torch 2.15.0` / `triton 3.9.0` / `flashinfer-python 0.7.7` / `sglang-kernel 0.4.12` / `sgl-deep-gemm 0.3.0`，零 SGLang 源码补丁）、合入社区 **PR #27**（2× RTX PRO 6000 Blackwell TP=2 配置），并落地一整套**模型无关通用底座加速**：① **宿主内存 2 MiB THP + NUMA Node 0 隔离**（`MADV_HUGEPAGE` + `MPOL_INTERLEAVE 0xFE`，`AnonHugePages 288.3 GiB`、`Swap 0 kB`，停服 `53.7 → 15.6 s`）；② **CPU 引擎 ZMM 溢出修复 + `SeqCst` 无 `FUTEX_WAKE` 稳态解码 + `64↔112` 无丢唤醒弹性 SMT**（`XTIER_ELASTIC_SMT=1`，`TSan`/`ASan+UBSan` 0 报告）；③ **弹性显存预测器解耦**（消除 40K+ 多轮缓存续写整池误释放，T2 首包 `21.0 → 1.18 s`）；④ **W-TinyLFU 抗抖动换槽 + Socket-0 本地 8×18 MiB THP 锁页聚合 DMA 环**（换槽降 **6.5×**，零种子 1214 自动收敛至 `61.4%` 命中 / `436 µs`）；⑤ **NVFP4 纯 256-bit YMM 微核**（`XTIER_NVFP4_YMM=1`）、**DS4.1 单会话 1M RoPE 扩展与可选 64K 单块分块**、**5 步开机预热**（预编 `bm=64` 续写核 + 预增长弹性热槽，首请求 `2.66 → 0.35 s`）及 **启动台 HTTP/1.1 Keep-Alive + `TCP_NODELAY`**。全量 Tier 0/1（43+11 项）、TSan/ASan、Tier 2 快检（Hy4-Flash / Qwen3.8）、DS4.1-1214 1M Tier 3 全套（520K **`9,907 tok/s`**、950K 单会话 `69.8 GiB` 零 OOM、1/2/4 路照抄全 `0/8`、1M `abuse_test` `44/44`、`2^31`/`2^32` 回绕、SM86 模拟）与干净 checkout 演练全过。[报告](docs/reports/2026-12-15-v0.2.0-sglang-22cc4c0.md)
 - **2026-12-07（v0.1.16）**：跟进官方 SGLang main `58859cd81a`（`4f705e351b` 之后 488 个提交，核心依赖零变更），并打包发布 v0.1.15 之后的演进与社区 PR：① **`RowStore` 4-Way W-TinyLFU + Doorkeeper 与预取 Pin、`kvstore` `TP >= 1` 分片与可选零显存 `2-Byte Shuffle + LZ4` 无损压缩、`dspark_online` 在线步耗校准、`thinking_grammar` 思考区语法掩码跳过、`mhc_sm120` 启动调优峰值显存减半（`22.25 → 9.35 GB`）**（`eb335fe`）；② **模型包彻底解耦、统一 `gated_act`、21 项 `XTIER_RECALL_*` 环境变量收敛与 `TOKEN_SYNC`/`JIT_DEPS` 退役**（`1f1765c`）；③ **社区 PR #24**（TP 跨卡同步 `recall_hot` 修复 compact 验证预算分歧）、**#25**（CMake `-DXTIER_BUILD_KVSTORE=OFF` 开关）与 **#26**（启动台启停串行化与停机前参数校验）。零补丁适配上游：`planner` 切至 `is_draft_moe_model()`（#55054）、`thinking_grammar` 切至 `build_verify_grammar_mask`、`platform` 并行分词三元组、`hy4_flash/dfly` `_accept` 关键字签名、`inkling2` `self.kvqr` 重排切片与 `moe_a2a_backend`、`EngramEmbedding._offload_backend`、Recall `output_emitted` 与 `kvstore/bridge` `RuntimeError` 回退。全量 Tier 0/1（50+18 项）、5 模型（DS4.1 520K 冷预填升至 **9,799 tok/s** / GLM-5.3 / Inkling-2 Tier 3 全量 + Hy4-Flash / Qwen3.8 Tier 2 快检）、SM86 模拟与干净 checkout 演练全过。[报告](docs/reports/2026-12-07-sglang-58859cd.md)
 - **2026-12-02（v0.1.15）**：跟进官方 SGLang main `4f705e351b`（`4ce41378f9` 之后 708 个提交，更新 `flashinfer-python 0.7.5.post1`、`sgl-deepseek-recipe 0.2.2`、`xgrammar 0.2.9`），并打包发布 **DeepSeek V4.1 SM120 融合 MXFP4 DSA 索引器**（520K 冷预填升至 **9,409 tok/s**、520K decode 降至 **29.41 ms/步**，`agent_bench` 一轮达 **191.4 tok/s**）、**锁页预算守卫 + 冷存储 `flock`/CRC 校验 + 单 NUMA 4 盘条带** 与 **2× L20 TP=2 启动台卡片**（#21）。零补丁适配上游：`hy4_flash/dfly.py` 切至挂钩上游原生 `HYV4FlashDFly` / `DFlyWorkerV2`（净删 1,250+ 行镜像并自动绕过上游 `DFlyWorkerV2.alloc_memory_pool` 遗漏 `sampling_params_pool` 缺陷）、退役已上游化的 `FlashIndexPool._select` 与 `Inkling2VisionAttention` 钩子、适配 `Inkling2Attention` `ModuleList` / `Inkling2Experts` 新属性 / `Qwen4Exp` `tokens_per_seq` 与 `in_graph` / Universal Recall `facts.all_greedy`。全量 36 项单测、5 模型（DS4.1 / Hy4-Flash / Inkling-2 Tier 3 全量 + Qwen3.8 / GLM-5.3 Tier 2 快检）、SM86 模拟与干净 checkout 演练全过。[报告](docs/reports/2026-12-02-sglang-4f705e3.md)
 - **2026-11-28（v0.1.14）**：① **通用上下文草稿检索（Universal Recall）与零同步 GPU 后缀续写（`propose_after`）**（`xtier/packs/speculative/recall/`）：将 Recall 从 DeepSeek 专属抽离为通用模块，覆盖全部 3 类投机框架（DSpark / EAGLE / DFly2 CUDA 图内融合），默认对 Qwen3.8 / GLM-5.3 / Hy4-Flash / Inkling-2 / MiniMax / DS4.1 开启（`XTIER_RECALL=1`），主模型逐词验证 100% 无损；② **DeepSeek V4.1 mHC Prefill 原地写回与显存双防线**：新增融合 Triton 原地内核 `mhc_post_combine_norm_prefill_inplace`（`XTIER_DS_MHC_INPLACE=1`，48K 实省 `1.56 GiB` 峰值显存），修复 `xtier/cache/elastic.py` 暖池尾块低估冷启峰值的弹性悬崖，并引入 `0.009 ms` 动态 PyTorch 分配器水位墙（`XTIER_CACHE_ELASTIC_TORCH_GUARD_GIB=1.6`，遇真正 OOM 自动放开回退），将 DS4.1 默认热槽从 `48K/35、32K/43` 提升至 `48K/37、32K/44`，全程 500K 显存峰值稳守 `69.52 GiB`（`1.60 GiB` 真实可用余量，0 次 OOM 告警）；③ **300W 全模型官方重测刷新**：DS4.1 `agent_bench` 169 请求合计 `163.9 → 174.0 tok/s`（`27.6 ms/步`，次轮长回复 `158.0`、64K/500K 冷预填 `8,024 / 9,103`），GLM-5.3 长回复破百 `97.6 → 101.0 tok/s`（全部 `105.5`），Inkling-2 `bs=2` `78.4 → 81.1`（稳态 `89.8`）、热态 agent 长回复 `73.6 tok/s`，Hy4-Flash `bs=4` `186.8–190.4 → 194.4`（稳态 `225.5`）。
 - **2026-11-28（v0.1.13）**：新增三项零 SGLang 补丁稳定性与冷启动修复：① `XTIER_KV_OFFLOAD=1` 下的 HiCache 混合驻留/落盘前缀过度承诺修复（仅统计已驱逐节点，并在上游未合入前锁定 Python `TreeCore` 防止 Rust `full.rs` 绕过）；② `SWAComponent.prepare_for_caching_req` 完整 span Radix 插入修复（消除新会话部分命中旧 SWA-less 前缀后的缓存冻结死点）；③ `EagleDraftWorker._capture_cuda_graphs` 启动期 Eager 草稿核与 QSA 多步草稿图元数据预热（`XTIER_DRAFT_PREWARM=1` 默认开启，消除首步 ~500 ms `cuModuleLoadData` 卡顿与 TP>1 死锁，零修改 `eagle.py` 规避越界读）。
-- **2026-11-26（v0.1.12）**：修复一些 bug。
 
 更早的版本更新与完整细节见 [docs/changelog.md](docs/changelog.md)。
 

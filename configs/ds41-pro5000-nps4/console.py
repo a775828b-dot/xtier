@@ -32,25 +32,26 @@ POOL = 1048576
 
 def _common():
     """The options every model has; the context's label and hint say what the KV pool is on this card."""
-    options = common_options('DSpark')
+    options = common_options('DSpark', contexts=('1048576', '524288', '393216', '262144'))
     context = next(o for o in options if o['key'] == 'context')
+    context['choices'][0][1] = '1M · 单会话满窗'
     context.update(label='上下文 · KV 池 1M', hint=(
-        '单个请求的上限。所有请求共用的 KV 池固定 1M token（基线配置和上下文一样大）：池子比上下文大，主会话的缓存就不会被子 agent '
-        '的提示挤掉。约 37 万 token 的会话在 3 个 8 万 token 的请求之后回来，1M 池缓存全在、首字 1.8 秒；512K 池被挤掉 12 万 token、'
-        '要重读 20 秒（11-12 实测）。比 512K 的池多占 0.86 GiB 显存，decode 时每层少 1 个热专家槽，速度没有可测的差别'))
+        '单个请求的上限（支持单会话 1M 满窗；1M 时自动启用 max_position_embeddings=1049088 与 +512 保留槽兼容 DSpark 超前预测）。'
+        '所有请求共用的 KV 池固定至少 1M token（基线配置和上下文一样大），多并发/子 agent 场景可切 512K 上限防互相挤出；'
+        '1M 池仅比 512K 多占 0.86 GiB 显存，decode 速度无差异'))
     return options
 
 
 MODEL = {
     'id': 'ds41', 'order': 30,
-    'name': 'DeepSeek V4.1 Flash 1017', 'code': 'DSV4.1-1017', 'port': 18190, 'served': 'DeepSeek-V4.1-Flash-1017',
+    'name': 'DeepSeek V4.1 Flash (1214 / 1017)', 'code': 'DSV4.1', 'port': 18190, 'served': 'DeepSeek-V4.1-Flash-1214',
     'spec': 'DSpark', 'arch': '40 层 · 384 专家 · Engram 189 GB 行放 NVMe · MXFP4',
     'hardware': 'RTX PRO 5000 · 2×EPYC 9334 NPS4', 'ready_timeout': 2400,
     # README agent speed (production's agent_bench, two rounds, 2026-11-24: these defaults, compact verification,
     # context Recall on, expert calls of up to 24 tokens): decode of the long responses (>= 300 tokens),
     # cold prefill of the 64K / 500K sessions (mean of the rounds; both 500K rounds exceed 9,000 tok/s)
-    'bench': {'kind': 'agent', 'dec': '158.0', 'pre': '8024 / 9103',
-              'title': 'agent 速度（agent_bench v0.1.14 实测）：decode = 稳态长回复 158.0（两轮均值 155.0；含工具调用全部 169 请求 174.0，4 路同时新写 268），prefill = 稳态 64K / 500K 冷 prefill'},
+    'bench': {'kind': 'agent', 'dec': '165.5', 'pre': '7630 / 9199 (64K单块 9573)',
+              'title': 'DeepSeek V4.1 Flash 1214 单会话 1M 实测（v0.2.0 / SGLang 22cc4c02cb）：agent_bench 两轮 149 请求 decode 165.5 tok/s（首轮 169.7，29.0 ms/步），384K/500K 冷 prefill 9,245 / 9,199（context_speed 520K 9,907、950K 单会话 69.8 GiB 零 OOM；64K 单块档 9,573 tok/s）'},
     'options': _common() + [
         # compact since 2026-11-12, with 4 running requests: a step's time goes by the rows verified in all (a tier of
         # 6 rows each), so with several requests it pays to verify fewer tokens a request

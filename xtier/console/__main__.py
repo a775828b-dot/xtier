@@ -119,6 +119,9 @@ class Jobs:
 def make_handler(console, jobs):
     class Handler(BaseHTTPRequestHandler):
         server_version = 'xtier-console'
+        protocol_version = 'HTTP/1.1'
+        disable_nagle_algorithm = True
+        timeout = 60
 
         def log_message(self, fmt, *args):   # the page polls every 2 s
             pass
@@ -132,6 +135,7 @@ def make_handler(console, jobs):
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.end_headers()
             self.wfile.write(data)
+            self.wfile.flush()
 
         def _json(self, value, code=200):
             self._send(code, json.dumps(value, ensure_ascii=False))
