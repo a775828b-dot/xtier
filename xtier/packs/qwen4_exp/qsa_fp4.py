@@ -220,6 +220,24 @@ def pack_qsa_prefill_kv(original, *, k, v, req_to_token, req_indices, cu_k, tota
     return pack(_active[-1], req_to_token, req_indices, cu_k, total_k, max_k, output_dtype or torch.bfloat16)
 
 
+def paged_prefill(original, q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q):
+    """AROUND hook of sparse_gqa_paged_prefill_triton: dequantize packed NVFP4 (or SM86 FP8) pool rows via pack()."""
+    if not _active:
+        return original(q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, max_q=max_q)
+    import torch.nn.functional as F
+    from sglang.srt.layers.attention.qsa.sparse_attn import sparse_gqa_fwd_interface_triton_ck
+    num_entries = cu_q.shape[0] - 1
+    if q.shape[0] == 0 or num_entries == 0:
+        return torch.empty_like(q)
+    kv_lens_i32 = kv_lens.to(q.device, dtype=torch.int32)
+    cu_k = F.pad(kv_lens_i32.cumsum(0), (1, 0)).contiguous()
+    req_indices = torch.arange(num_entries, dtype=torch.int64, device=q.device) % slot_table.shape[0]
+    total_k = int(cu_k[-1].item())
+    max_k = int(kv_lens_i32.max().item()) if num_entries > 0 else 1
+    packed_k, packed_v = pack(_active[-1], slot_table, req_indices, cu_k, total_k, max_k, q.dtype)
+    return sparse_gqa_fwd_interface_triton_ck(q, packed_k, packed_v, indices, cu_q, cu_k, kv_lens_i32, scale)
+
+
 def extraction(original, k, v, req_to_token, req_indices, indices, seq_lens, cu_k, out_k, out_v, batch, topk,
                zero_fill_cols=0):
     if not _active:
@@ -246,7 +264,7 @@ def paged_attention(original, self, q, layer, forward_batch, topk_indices):
                                                trtllm_decode)
         batch, topk = topk_indices.shape
         if metadata.is_cuda_graph:
-            valid_counts, cu_seqlens_k = metadata.fa2_valid_counts, metadata.fa2_cu_seqlens_k
+            valid_counts, cu_seqlens_k = metadata.topk_valid_counts, metadata.fa2_cu_seqlens_k
             cu_seqlens_q = metadata.fa2_cu_seqlens_q
         else:
             valid_counts = torch.empty(batch, dtype=torch.int32, device=q.device)

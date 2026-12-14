@@ -165,6 +165,7 @@ def _init(original, self, num_embeddings, dim, layer_id, column_bounds, *args, m
     self.row_start, row_end = shard_range(num_embeddings, column_bounds, get_parallel().tp_rank, self.tp_size)
     self.rows = row_end - self.row_start
     self.host_table = None
+    self.npu_host_table = None
     self._offload_backend = None
     # what SGLang's __init__ sets for its peer reads, host table and DP lookups; none of them serves rows on NVMe, so
     # forward() comes to _lookup and the rows to _owned_rows (replaced below); a peer read falls back to the all-reduce
@@ -453,7 +454,18 @@ def _init_fast_mxfp8():
         raw_q = fq.get_mxfp8_quantization_sm100_module().mxfp8_quantize_sm100
         runner = gemm_base._b12x_gemm_mxfp8_runner(12, 0, True, torch.bfloat16)
         kcache = getattr(gemm_base, '_B12X_MM_MXFP8_KERNEL_CACHE', None)
+        if kcache is None:
+            from flashinfer.gemm import gemm_mm_mxfp8_cute_dsl as _mxfp8_dsl
+            kcache = getattr(_mxfp8_dsl, '_B12X_MM_MXFP8_KERNEL_CACHE', None)
         plan_fn = getattr(gemm_base, '_default_dense_plan', None)
+        if plan_fn is None:
+            from flashinfer.gemm.kernels.dense_blockscaled_gemm_sm120_b12x import (
+                _select_default_dense_gemm_plan,
+            )
+            from flashinfer.utils import get_device_sm_count
+            plan_fn = lambda m, n, k, dev: _select_default_dense_gemm_plan(
+                m, n, k, get_device_sm_count(dev), is_mxfp8=True, expected_m=m
+            )
         alpha_fn = getattr(gemm_base, '_prepare_alpha_for_launch', None)
         st = (raw_q, SfLayout.layout_128x4, runner, kcache, plan_fn, alpha_fn)
     except Exception as exc:
@@ -531,8 +543,11 @@ def _mxfp8_linear(original, input, *args, **kwargs):
                                 if entry is None and rows <= 1024 and kcache is not None and plan_fn is not None and alpha_fn is not None:
                                     runner(inputs=[q_input, weight.t(), x_scale_u8, weight_scale, out_dtype, out, None], tactic=-1)
                                     plan = plan_fn(rows, n, k, input.device)
-                                    ckey = (32, plan.mma_tiler_mn, (1, 1), plan.swap_ab, False, 'sm120', None, True, out_dtype)
+                                    tma = (n % 8 == 0)
+                                    ckey = (32, plan.mma_tiler_mn, (1, 1), plan.swap_ab, False, 'sm120', tma, True, out_dtype)
                                     hit = kcache.get(ckey)
+                                    if hit is None:
+                                        hit = kcache.get((32, plan.mma_tiler_mn, (1, 1), plan.swap_ab, False, 'sm120', None, True, out_dtype))
                                     if hit is not None:
                                         entry = _b12x_plan_memo[pkey] = (hit[0], alpha_fn(None, input.device))
                                     if bias is not None:
@@ -547,7 +562,7 @@ def _mxfp8_linear(original, input, *args, **kwargs):
                                 if bias is not None:
                                     out += bias
                                 return out.view(*input.shape[:-1], n)
-                            pin_tactic = args[5] if len(args) > 5 else kwargs.get('pin_tactic', False)
+                            pin_tactic = args[6] if len(args) > 6 else kwargs.get('pin_tactic', False)
                             return original(q_input.view(*input.shape), weight, weight_scale,
                                             input_scale=x_scale_u8, bias=bias, output_dtype=out_dtype,
                                             backend=backend, pin_tactic=pin_tactic)

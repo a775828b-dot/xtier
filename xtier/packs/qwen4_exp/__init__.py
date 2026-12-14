@@ -26,7 +26,7 @@ import logging
 import os
 
 logger = logging.getLogger(__name__)
-PLE = 'sglang.srt.models.qwen4_exp_ple_table.allocate_ple_host_table'
+PLE = 'sglang.srt.layers.ple_host_table.allocate_ple_host_table'
 HC_MIX = 'sglang.kernels.ops.gemm.hc_mix.fused_hc_mix'
 MODELS = 'sglang.srt.models.qwen4_exp'
 QSA_PREFILL = 'sglang.srt.layers.attention.qsa.mqa.tilelang_qsa_mqa_prefill'
@@ -63,6 +63,7 @@ def install(registry, hook_type):
         registry.register(f'{QSA_BACKEND}.forward_extend', qsa_fp4.forward_extend, hook_type.AROUND)
         registry.register(f'{QSA_BACKEND}._forward_paged_attention', qsa_fp4.paged_attention, hook_type.AROUND)
         registry.register(f'{SPARSE_ATTN}.pack_qsa_prefill_kv', qsa_fp4.pack_qsa_prefill_kv, hook_type.AROUND)
+        registry.register(f'{SPARSE_ATTN}.sparse_gqa_paged_prefill_triton', qsa_fp4.paged_prefill, hook_type.AROUND)
         registry.register(f'{SPARSE_ATTN}.qwen_sparse_kv_extraction_compact_triton', qsa_fp4.extraction,
                           hook_type.AROUND)
         registry.register(f'{KV_FP4}.NVFP4KVCacheMethod.create_buffers', qsa_fp4.create_buffers, hook_type.AFTER)

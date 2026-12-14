@@ -115,6 +115,9 @@ def _window_indexer_forward(
 
 def _dsa_layer_skips_topk(original, config, layer_id):
     layer_types = getattr(config, 'layer_types', None)
+    if layer_types is None:
+        text_config = getattr(config, 'text_config', None)
+        layer_types = getattr(text_config, 'layer_types', None) if text_config is not None else None
     if layer_types is not None and 0 <= layer_id < len(layer_types) and layer_types[layer_id] == 'sliding_attention':
         return True
     return original(config, layer_id)

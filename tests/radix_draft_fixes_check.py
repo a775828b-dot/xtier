@@ -211,7 +211,7 @@ def main():
             _check(torch.equal(req_to_token, r2t_ref), 'eager draft prewarm must not mutate req_to_token')
 
             # Live CUDA QSA draft-graph metadata prewarm on cloned buffers
-            pool = SimpleNamespace(qsa_compress_ratio=4, qsa_compressed_page_size=16)
+            pool = SimpleNamespace(qsa_compress_ratio=4, qsa_ring_size=8, qsa_compressed_page_size=16)
             max_pages = 8
             ratio = 4
             b0_meta = {

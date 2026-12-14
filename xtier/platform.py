@@ -689,10 +689,10 @@ def _prewarm_qsa_draft_graph_metadata(draft_attn_backend) -> int:
             )
         except (KeyError, AttributeError):
             continue
-        buffers, r2t, row_stride, max_pages, ratio, full_page = args
+        buffers, *rest = args
         cloned = tuple(tuple(buf.clone() for buf in group) for group in buffers)
         launch_draft_graph_metadata(
-            (cloned, r2t, row_stride, max_pages, ratio, full_page),
+            (cloned, *rest),
             torch.zeros(bs, dtype=torch.int64, device=device),
             torch.zeros(bs, dtype=torch.int64, device=device),
             bs,

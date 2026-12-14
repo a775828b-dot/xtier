@@ -96,5 +96,21 @@ got = qsa_fp4.pack(raw, req_to_token, p_req, p_cu, sum(p_lens), max(p_lens), tor
 same = torch.equal(ref[0], got[0]) and torch.equal(ref[1], got[1])
 ok &= same
 print(f'prefill packing of {p_lens} tokens: identical to SGLang on the dequantized pool: {same}')
+
+# paged prefill hook: sparse_gqa_paged_prefill_triton on NVFP4 pool vs SGLang on dequantized pool
+from sglang.srt.layers.attention.qsa.sparse_attn import sparse_gqa_paged_prefill_triton
+pp_lens = torch.tensor([1024, 2048], dtype=torch.int32, device=DEV)
+pp_q_lens = [32, 48]
+pp_cu_q = torch.tensor([0] + pp_q_lens, dtype=torch.int32, device=DEV).cumsum(0)
+pp_q = torch.randn((sum(pp_q_lens), 16, DIM), dtype=torch.bfloat16, device=DEV)
+pp_slot = req_to_token[:2, :2048].contiguous()
+pp_idx = torch.randint(0, 1024, (sum(pp_q_lens), 128), dtype=torch.int32, device=DEV)
+ref_pp = sparse_gqa_paged_prefill_triton(pp_q, kref, vref, pp_slot, pp_idx, pp_cu_q, pp_lens, 1.0 / (DIM ** 0.5), max_q=max(pp_q_lens))
+with qsa_fp4._layer(raw):
+    got_pp = qsa_fp4.paged_prefill(sparse_gqa_paged_prefill_triton, pp_q, raw[0], raw[1], pp_slot, pp_idx, pp_cu_q, pp_lens, 1.0 / (DIM ** 0.5), max_q=max(pp_q_lens))
+pp_diff = (ref_pp.float() - got_pp.float()).abs().max().item()
+pp_ok = pp_diff <= 1e-2
+ok &= pp_ok
+print(f'paged prefill hook: max_abs_diff vs SGLang on dequantized pool: {pp_diff:.6f} ({pp_ok})')
 print('PASS' if ok else 'FAIL')
 sys.exit(0 if ok else 1)
