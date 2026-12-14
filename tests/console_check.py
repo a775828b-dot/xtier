@@ -295,7 +295,7 @@ seen = []
 class FakeOpenAI(BaseHTTPRequestHandler):
     def do_POST(self):
         seen.append((self.path, json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
-        self.send_response(500 if len(seen) > 3 else 200)
+        self.send_response(500 if len(seen) > 5 else 200)
         self.send_header('Content-Type', 'application/json')
         self.end_headers()
         self.wfile.write(b'{}')
@@ -308,10 +308,14 @@ fake = ThreadingHTTPServer(('127.0.0.1', 0), FakeOpenAI)
 threading.Thread(target=fake.serve_forever, daemon=True).start()
 deadline = time.monotonic() + 60
 assert core.warm_up(fake.server_address[1], 'Some-Model', deadline) == ''
-assert [p for p, _ in seen] == ['/v1/chat/completions'] * 3
-sizes = [len(b['messages'][0]['content']) for _, b in seen]
-assert sizes == sorted(sizes) and all(b['model'] == 'Some-Model' and b['max_tokens'] == 8 and b['top_k'] > 0
-                                     and 0 < b['top_p'] < 1 and b['temperature'] > 0 for _, b in seen), seen
+assert [p for p, _ in seen] == ['/v1/chat/completions'] * 5
+single = [b for _, b in seen if len(b['messages']) == 1]
+extend = [b for _, b in seen if len(b['messages']) == 3]
+assert len(single) == 4 and len(extend) == 1 and extend[0]['messages'][0] == single[2]['messages'][0], seen
+sizes = [len(b['messages'][0]['content']) for b in single]
+assert sizes == sorted(sizes) and single[-1]['max_tokens'] == 160 and all(
+    b['model'] == 'Some-Model' and b['top_k'] > 0 and 0 < b['top_p'] < 1 and b['temperature'] > 0
+    and (b is single[-1] or b['max_tokens'] == 8) for _, b in seen), seen
 assert 'HTTP Error 500' in core.warm_up(fake.server_address[1], 'Some-Model', deadline)
 fake.shutdown()
 # a warm-up that takes the server down (out of memory, a crash) is not a server that is ready

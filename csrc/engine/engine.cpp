@@ -56,7 +56,7 @@ namespace {
 #define XTIER_LANE_TIMING 0          // offline: print per-phase worker idle at the barriers (bench/ds41_lane_timing.py)
 #endif
 #ifndef XTIER_WIDE_ROWS_M
-#define XTIER_WIDE_ROWS_M 6  // largest M>4 that still processes two rows per iteration
+#define XTIER_WIDE_ROWS_M 4  // largest M>4 that still processes two rows per iteration (4 avoids ZMM spills at M=5..6)
 #endif
 // Each switch below preserves every FP32 operation and accumulation order.
 #ifndef XTIER_BALANCED_SMALL_DOWN
@@ -124,6 +124,32 @@ inline __m512bh unpack(const uint8_t *p,const uint8_t *s, const std::array<uint1
     __m512i t1=_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*)table[s[mx?0:1]].data()));
     return (__m512bh)_mm512_permutex2var_epi8(t0,idx,t1);
 }
+#if defined(__AVX512VL__)
+// Pure 256-bit YMM Block-16 NVFP4 unpack (16 weights 8B + 1 E4M3 scale -> 16 BF16 in __m256bh):
+// Uses vpbroadcastq ymm + in-lane 1-cycle vpermb ymm instead of 3-4 cycle 512-bit cross-lane vpermt2b zmm.
+inline __m256bh unpack_nvfp4_ymm(const uint8_t *p8,uint8_t sc) {
+    int64_t q;std::memcpy(&q,p8,8);
+    __m256i v=_mm256_set1_epi64x(q);
+    __m256i idx=_mm256_ternarylogic_epi32(_mm256_multishift_epi64_epi8(_mm256_load_si256((const __m256i*)unpack_shift.data()),v),
+                                          _mm256_set1_epi8(0x1E),_mm256_load_si256((const __m256i*)unpack_select.data()),0xEA);
+    __m256i t=_mm256_load_si256((const __m256i*)lut[sc].data());
+    return (__m256bh)_mm256_permutexvar_epi8(idx,t);
+}
+inline __m128 hsum4_ps_ymm(__m256 a0,__m256 a1,__m256 a2,__m256 a3) {
+    __m128 c0=_mm_add_ps(_mm256_castps256_ps128(a0),_mm256_extractf128_ps(a0,1));
+    __m128 c1=_mm_add_ps(_mm256_castps256_ps128(a1),_mm256_extractf128_ps(a1,1));
+    __m128 c2=_mm_add_ps(_mm256_castps256_ps128(a2),_mm256_extractf128_ps(a2,1));
+    __m128 c3=_mm_add_ps(_mm256_castps256_ps128(a3),_mm256_extractf128_ps(a3,1));
+    __m128 s01=_mm_add_ps(_mm_unpacklo_ps(c0,c1),_mm_unpackhi_ps(c0,c1));
+    __m128 s23=_mm_add_ps(_mm_unpacklo_ps(c2,c3),_mm_unpackhi_ps(c2,c3));
+    return _mm_add_ps(_mm_movelh_ps(s01,s23),_mm_movehl_ps(s23,s01));
+}
+inline float hsum1_ps_ymm(__m256 a) {
+    __m128 c=_mm_add_ps(_mm256_castps256_ps128(a),_mm256_extractf128_ps(a,1));
+    __m128 s=_mm_add_ps(c,_mm_movehdup_ps(c));
+    return _mm_cvtss_f32(_mm_add_ss(s,_mm_movehl_ps(s,s)));
+}
+#endif
 #else
 inline __m512bh unpack(const uint8_t *p,const uint8_t *s, const std::array<uint16_t,16>* table=lut.data(), bool mx=false) {
     __m128i v=_mm_loadu_si128((const __m128i*)p),mask=_mm_set1_epi8(15);
@@ -435,10 +461,31 @@ struct Free {size_t size=0;void operator()(uint8_t *p) const {if(p)munmap(p,size
 using Bytes=std::unique_ptr<uint8_t,Free>;
 Bytes alloc(size_t n,int node) {
     size_t page=size_t(sysconf(_SC_PAGESIZE)),bytes=(n+page-1)/page*page;
-    void *p=mmap(nullptr,bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
-    if(p==MAP_FAILED)throw std::bad_alloc();
+#if XTIER_HUGEPAGES
+    static const bool thp=[]{const char *v=std::getenv("XTIER_THP");return !v||std::string(v)!="0";}();
+    static const bool thp_populate=[]{const char *v=std::getenv("XTIER_THP_POPULATE");return v&&std::string(v)=="1";}();
+#else
+    constexpr bool thp=false,thp_populate=false;
+#endif
+    void *p=MAP_FAILED;
+    constexpr size_t HUGE=size_t(2)<<20;
+    if(thp&&bytes>=HUGE) {
+        // 2 MiB virtual alignment so full huge-page spans fault cleanly without edge-fragmentation loss.
+        void *raw=mmap(nullptr,bytes+HUGE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        if(raw==MAP_FAILED)throw std::bad_alloc();
+        uintptr_t addr=reinterpret_cast<uintptr_t>(raw);
+        uintptr_t aligned=(addr+HUGE-1)&~(HUGE-1);
+        size_t lead=aligned-addr,tail=(addr+bytes+HUGE)-(aligned+bytes);
+        if(lead)munmap(raw,lead);
+        if(tail)munmap(reinterpret_cast<void*>(aligned+bytes),tail);
+        p=reinterpret_cast<void*>(aligned);
+    } else {
+        p=mmap(nullptr,bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        if(p==MAP_FAILED)throw std::bad_alloc();
+    }
     Bytes memory(static_cast<uint8_t*>(p),Free{bytes});
     unsigned long mask=1ul<<node;
+    bool mbind_ok=true;
     // Override an inherited process-wide interleave policy for these weights only.
     // Preferred, not bound: under memory pressure on this node (e.g. page cache from model
     // loading) pages spill to another node instead of invoking the OOM killer.
@@ -446,16 +493,16 @@ Bytes alloc(size_t n,int node) {
         // A container whose seccomp profile denies mbind (Docker's default without CAP_SYS_NICE, e.g. rented
         // GPU machines): the owning workers' first touch still puts the pages on their node.
         if(errno!=EPERM)throw std::runtime_error("Binding weight shard to its NUMA node failed");
+        mbind_ok=false;
         static std::once_flag warned;
         std::call_once(warned,[]{std::fprintf(stderr,"[xtier] mbind not permitted: weight shards placed by the workers' first touch\n");});
     }
 #if XTIER_HUGEPAGES
     // Advisory only: THP "madvise" policy; failure keeps 4KiB pages and identical math.
-    // XTIER_THP=0 skips it: with defrag=madvise every huge-page fault may compact memory
-    // synchronously, which stalls loading when RAM is nearly full (DeepSeek V4.1: ~12 s
-    // per layer, while only ~12% of the shards ended up on huge pages anyway).
-    static const bool thp=[]{const char *v=std::getenv("XTIER_THP");return !v||std::string(v)!="0";}();
-    if(thp)madvise(p,bytes,MADV_HUGEPAGE);
+    if(thp) {
+        madvise(p,bytes,MADV_HUGEPAGE);
+        if(thp_populate&&mbind_ok&&bytes>=HUGE)madvise(p,bytes&~(HUGE-1),23 /* MADV_POPULATE_WRITE */);
+    }
 #endif
     return memory; // Pages are committed by their owning workers during initialization.
 }
@@ -465,7 +512,11 @@ struct Group {int expert=0,slot=0,count=0,row=0;int token[MAX_M]{};float route[M
 struct alignas(64) Done {std::atomic<uint64_t> epoch{0};};
 
 class Executor {
-    int threads,nodes;
+    int threads,nodes,base_lanes=0,max_lanes=0,base_threads=0,smt_threads=0;
+    bool elastic_smt=false;
+    int smt_park_ms=15;
+    int smt_route_thresh=24;
+    alignas(64) std::atomic<bool> prestash_abort{false};
     int spin_limit=32768;
     // Spins before sleeping after the current call: the full limit after decode-sized calls
     // (the next layer's call follows within ~1 ms), a short one after prefill calls so idle
@@ -476,6 +527,10 @@ class Executor {
     std::unique_ptr<Done[]> done;
     Done node_done[MAX_NODES];
     alignas(64) std::atomic<uint32_t> epoch{0};
+    alignas(64) std::atomic<int> sleeping_base{0};
+    alignas(64) std::atomic<uint32_t> smt_epoch{0};
+    alignas(64) std::atomic<int> sleeping_smt{0};
+    alignas(64) std::atomic<int> active_lanes{0};
     std::atomic<bool> quit{false};
     std::atomic<int> affinity_error{0};
     using Task=void(*)(void*,int,int,int);
@@ -508,55 +563,115 @@ public:
             if(prefill_spin<1||prefill_spin>4194304)throw std::runtime_error("Invalid prefill spin count");
         }
         const int cores=node_cores(n);
+        max_lanes=n/nodes;
+        base_lanes=std::min(cores,max_lanes);
+        base_threads=base_lanes*nodes;
+        smt_threads=n-base_threads;
+        const char *es=std::getenv("XTIER_ELASTIC_SMT");
+        elastic_smt=(smt_threads>0)&&(!es||std::string(es)!="0");
+        if(const char *s=std::getenv("XTIER_SMT_PARK_MS"))smt_park_ms=std::max(0,std::stoi(s));
+        if(const char *s=std::getenv("XTIER_SMT_ROUTE_THRESH"))smt_route_thresh=std::max(0,std::stoi(s));
         {
             static std::once_flag logged;
-            std::call_once(logged,[&]{std::fprintf(stderr,"[xtier] %d worker nodes, %d threads (%d cores + %d SMT per node): %s\n",
-                                                   nodes,n,std::min(cores,n/nodes),std::max(0,n/nodes-cores),topology().describe.c_str());});
+            std::call_once(logged,[&]{std::fprintf(stderr,"[xtier] %d worker nodes, %d threads (%d cores + %d SMT per node, elastic_smt=%d thresh=%d park=%dms): %s\n",
+                                                   nodes,n,base_lanes,std::max(0,max_lanes-base_lanes),int(elastic_smt),smt_route_thresh,smt_park_ms,topology().describe.c_str());});
         }
         try {
-            for(int i=0;i<n;i++)workers.emplace_back([this,i,n,cores] {
+            for(int i=0;i<n;i++)workers.emplace_back([this,i,cores] {
                 // Lanes past the node's first `cores` physical cores run on their SMT siblings.
-                int node=i%nodes,lane=i/nodes,lanes=n/nodes,cpu=worker_cpu(i,cores);
+                const int node=i%nodes,lane=i/nodes,cpu=worker_cpu(i,cores);
+                const bool is_smt=elastic_smt&&lane>=base_lanes;
                 cpu_set_t cpus;CPU_ZERO(&cpus);CPU_SET(cpu,&cpus);
                 if(pthread_setaffinity_np(pthread_self(),sizeof(cpus),&cpus))affinity_error.store(1);
-                uint32_t seen=0;int spins=0;
-                while(!quit.load(std::memory_order_relaxed)) {
-                    uint32_t e=epoch.load(std::memory_order_acquire);
-                    if(e==seen) {
-                        _mm_pause();
-                        if(++spins>=spin_budget.load(std::memory_order_relaxed)) {
-                            if(epoch.load(std::memory_order_acquire)==seen && !quit.load())
-                                syscall(SYS_futex,&epoch,FUTEX_WAIT_PRIVATE,seen,nullptr,nullptr,0);
-                            spins=0;
+                if(!is_smt) {
+                    uint32_t seen=0;int spins=0;
+                    while(!quit.load(std::memory_order_relaxed)) {
+                        uint32_t e=epoch.load(std::memory_order_acquire);
+                        if(e==seen) {
+                            _mm_pause();
+                            if(++spins>=spin_budget.load(std::memory_order_relaxed)) {
+                                // SeqCst Dekker pair with dispatch(): eliminates FUTEX_WAKE syscalls in hot decode without lost wakeups.
+                                sleeping_base.fetch_add(1,std::memory_order_seq_cst);
+                                if(epoch.load(std::memory_order_seq_cst)==seen && !quit.load(std::memory_order_seq_cst))
+                                    syscall(SYS_futex,&epoch,FUTEX_WAIT_PRIVATE,seen,nullptr,nullptr,0);
+                                sleeping_base.fetch_sub(1,std::memory_order_relaxed);
+                                spins=0;
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    if(quit.load(std::memory_order_relaxed))break;
+                        if(quit.load(std::memory_order_relaxed))break;
 #if XTIER_LANE_TIMING
-                    lane_start[i]=now_ns();
+                        lane_start[i]=now_ns();
 #endif
-                    spins=0;current(context,node,lane,lanes);seen=e;
+                        spins=0;
+                        const int al=active_lanes.load(std::memory_order_relaxed);
+                        current(context,node,lane,al);seen=e;
 #if XTIER_LANE_TIMING
-                    lane_end[i]=now_ns();
+                        lane_end[i]=now_ns();
 #endif
 #if XTIER_NODE_BARRIER
-                    if(lane==0) {
-                        // Gather this node's workers on local cache lines; the caller
-                        // then polls one flag per node instead of one per worker.
-                        for(int j=i+nodes;j<n;j+=nodes)while(done[j].epoch.load(std::memory_order_acquire)!=e)_mm_pause();
-                        node_done[node].epoch.store(e,std::memory_order_release);
-                        continue;
-                    }
+                        if(lane==0) {
+                            // Gather this node's active workers on local cache lines; the caller
+                            // then polls one flag per node instead of one per worker.
+                            const int active_n=al*nodes;
+                            for(int j=i+nodes;j<active_n;j+=nodes)while(done[j].epoch.load(std::memory_order_acquire)!=e)_mm_pause();
+                            node_done[node].epoch.store(e,std::memory_order_release);
+                            continue;
+                        }
 #endif
-                    done[i].epoch.store(e,std::memory_order_release);
+                        done[i].epoch.store(e,std::memory_order_release);
+                    }
+                } else {
+                    uint32_t seen_smt=0;int spins=0;
+                    auto last_active=std::chrono::steady_clock::now();
+                    while(!quit.load(std::memory_order_relaxed)) {
+                        uint32_t se=smt_epoch.load(std::memory_order_acquire);
+                        if(se==seen_smt) {
+                            _mm_pause();
+                            ++spins;
+                            bool park=false;
+                            const int sb=spin_budget.load(std::memory_order_relaxed);
+                            if(sb<spin_limit) {
+                                park=(spins>=sb);
+                            } else if(smt_park_ms<=0) {
+                                park=(spins>=1024);
+                            } else if((spins&4095)==0) {
+                                auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now()-last_active).count();
+                                park=(elapsed>=smt_park_ms);
+                            }
+                            if(park) {
+                                sleeping_smt.fetch_add(1,std::memory_order_seq_cst);
+                                if(smt_epoch.load(std::memory_order_seq_cst)==seen_smt && !quit.load(std::memory_order_seq_cst))
+                                    syscall(SYS_futex,&smt_epoch,FUTEX_WAIT_PRIVATE,seen_smt,nullptr,nullptr,0);
+                                sleeping_smt.fetch_sub(1,std::memory_order_relaxed);
+                                spins=0;
+                            }
+                            continue;
+                        }
+                        if(quit.load(std::memory_order_relaxed))break;
+                        const uint32_t e=epoch.load(std::memory_order_relaxed);
+                        const int al=active_lanes.load(std::memory_order_relaxed);
+#if XTIER_LANE_TIMING
+                        lane_start[i]=now_ns();
+#endif
+                        spins=0;current(context,node,lane,al);seen_smt=se;
+                        last_active=std::chrono::steady_clock::now();
+#if XTIER_LANE_TIMING
+                        lane_end[i]=now_ns();
+#endif
+                        done[i].epoch.store(e,std::memory_order_release);
+                    }
                 }
             });
-            dispatch(nullptr,[](void*,int,int,int){});
+            dispatch(nullptr,[](void*,int,int,int){},true);
             if(affinity_error.load())throw std::runtime_error("CPU affinity rejected");
         } catch(...) {stop();throw;}
     }
     // Set before dispatching a call: how long workers keep spinning after it.
     void set_decode(bool decode){spin_budget.store(decode?spin_limit:std::min(spin_limit,prefill_spin),std::memory_order_relaxed);}
+    int smt_thresh() const{return smt_route_thresh;}
+    bool prestash_aborted() const{return prestash_abort.load(std::memory_order_relaxed);}
 #if XTIER_LANE_TIMING
     static int64_t now_ns(){return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
     int64_t lane_start[128]{},lane_end[128]{};
@@ -574,32 +689,91 @@ public:
         }
     }
 #endif
-    void dispatch(void *object,Task fn) {
+    void dispatch(void *object,Task fn,bool use_smt=true) {
 #if XTIER_LANE_TIMING
         int64_t t0=now_ns();
 #endif
-        context=object;current=fn;uint32_t e=epoch.load(std::memory_order_relaxed)+1;
-        epoch.store(e,std::memory_order_release);
-        syscall(SYS_futex,&epoch,FUTEX_WAKE_PRIVATE,threads,nullptr,nullptr,0);
+        const bool smt=elastic_smt&&use_smt;
+        const int al=(!elastic_smt||smt)?max_lanes:base_lanes;
+#if !XTIER_NODE_BARRIER || XTIER_LANE_TIMING
+        const int active_n=al*nodes;
+#endif
+        context=object;current=fn;
+        active_lanes.store(al,std::memory_order_relaxed);
+        uint32_t e=epoch.load(std::memory_order_relaxed)+1;
+        epoch.store(e,std::memory_order_seq_cst);
+        if(sleeping_base.load(std::memory_order_seq_cst)>0)
+            syscall(SYS_futex,&epoch,FUTEX_WAKE_PRIVATE,elastic_smt?base_threads:threads,nullptr,nullptr,0);
+        if(smt) {
+            uint32_t se=smt_epoch.load(std::memory_order_relaxed)+1;
+            smt_epoch.store(se,std::memory_order_seq_cst);
+            if(sleeping_smt.load(std::memory_order_seq_cst)>0)
+                syscall(SYS_futex,&smt_epoch,FUTEX_WAKE_PRIVATE,smt_threads,nullptr,nullptr,0);
+        }
 #if XTIER_NODE_BARRIER
         for(int node=0;node<nodes;node++)while(node_done[node].epoch.load(std::memory_order_acquire)!=e)_mm_pause();
 #else
-        for(int i=0;i<threads;i++)while(done[i].epoch.load(std::memory_order_acquire)!=e)_mm_pause();
+        for(int i=0;i<active_n;i++)while(done[i].epoch.load(std::memory_order_acquire)!=e)_mm_pause();
 #endif
 #if XTIER_LANE_TIMING
         int64_t seen=now_ns();
         if(object&&tag>0&&tag<3) {
             double ws=0,me=0,fe=1e18,le=0;
-            for(int i=0;i<threads;i++){double a=lane_start[i]-t0,b=lane_end[i]-t0;ws+=a;me+=b;fe=std::min(fe,b);le=std::max(le,b);}
-            auto &a=acc[tag];a[0]++;a[1]+=ws/threads;a[2]+=fe;a[3]+=me/threads;a[4]+=le;a[5]+=seen-t0;
+            for(int i=0;i<active_n;i++){double a=lane_start[i]-t0,b=lane_end[i]-t0;ws+=a;me+=b;fe=std::min(fe,b);le=std::max(le,b);}
+            auto &a=acc[tag];a[0]++;a[1]+=ws/active_n;a[2]+=fe;a[3]+=me/active_n;a[4]+=le;a[5]+=seen-t0;
         }
 #endif
+    }
+    // Interruptible physical-core dispatch for L3 pre-stash: polls *watch_next and *watch_self and aborts in ~1 us.
+    int dispatch_prestash(void *object,Task fn,const uint32_t *watch_next,const uint32_t *watch_self) {
+        const int al=elastic_smt?base_lanes:max_lanes;
+        auto triggered=[&]() -> bool {
+            return (watch_next&&__atomic_load_n(watch_next,__ATOMIC_ACQUIRE)==1)
+                || (watch_self&&__atomic_load_n(watch_self,__ATOMIC_ACQUIRE)==1);
+        };
+        if(triggered())return 1;
+        prestash_abort.store(false,std::memory_order_relaxed);
+        context=object;current=fn;
+        active_lanes.store(al,std::memory_order_relaxed);
+        uint32_t e=epoch.load(std::memory_order_relaxed)+1;
+        epoch.store(e,std::memory_order_seq_cst);
+        if(sleeping_base.load(std::memory_order_seq_cst)>0)
+            syscall(SYS_futex,&epoch,FUTEX_WAKE_PRIVATE,elastic_smt?base_threads:threads,nullptr,nullptr,0);
+        bool aborted=false;
+#if XTIER_NODE_BARRIER
+        for(int node=0;node<nodes;node++) {
+            while(node_done[node].epoch.load(std::memory_order_acquire)!=e) {
+                if(!aborted&&triggered()) {
+                    prestash_abort.store(true,std::memory_order_release);
+                    aborted=true;
+                }
+                _mm_pause();
+            }
+        }
+#else
+        const int active_n=al*nodes;
+        for(int i=0;i<active_n;i++) {
+            while(done[i].epoch.load(std::memory_order_acquire)!=e) {
+                if(!aborted&&triggered()) {
+                    prestash_abort.store(true,std::memory_order_release);
+                    aborted=true;
+                }
+                _mm_pause();
+            }
+        }
+#endif
+        return aborted?1:0;
     }
     int size() const{return threads;}
     int node_count() const{return nodes;}
     void stop() {
-        quit.store(true);epoch.fetch_add(1,std::memory_order_seq_cst);
+        quit.store(true,std::memory_order_seq_cst);
+        epoch.fetch_add(1,std::memory_order_seq_cst);
         syscall(SYS_futex,&epoch,FUTEX_WAKE_PRIVATE,threads,nullptr,nullptr,0);
+        if(elastic_smt) {
+            smt_epoch.fetch_add(1,std::memory_order_seq_cst);
+            syscall(SYS_futex,&smt_epoch,FUTEX_WAKE_PRIVATE,threads,nullptr,nullptr,0);
+        }
         for(auto &w:workers)if(w.joinable())w.join();
     }
     ~Executor(){
@@ -653,6 +827,7 @@ struct PlanBase {
     virtual ~PlanBase()=default;
     virtual int forward(int,int,const uint16_t*,const int32_t*,const float*,float*)=0;
     virtual int forward_decode(int,int,const uint16_t*,const int32_t*,const float*,float*)=0;
+    virtual int prestash_l3(const int32_t*,int,const uint32_t*,const uint32_t*)=0;
     virtual void set_read_only(bool)=0;
     virtual void timings(double*)=0;
     virtual void shape(int*) const=0;
@@ -756,6 +931,9 @@ template<int FMT> class Plan: public PlanBase {
     // BF16 dot products (FP32 accumulation). Still finer than the FP8 activations of the
     // DeepSeek V4 reference; off by default (Qwen3.8 keeps the FP32 path bit for bit).
     bool down_bf16=false;
+    bool nvfp4_ymm=true;
+    int32_t prestash_list[16]{};
+    int prestash_n=0;
     // XTIER_DYNAMIC=1|2 (decode, m<=DECODE_M): workers of a node claim Gate/Down row chunks
     // from a node-local counter instead of a fixed equal share. Workers sharing a core
     // (SMT) or a busier node no longer hold the whole phase: measured 11-31% idle at the
@@ -797,6 +975,19 @@ template<int FMT> class Plan: public PlanBase {
     }
 
     int group_expert(int g) const {return groups[g].expert;}
+    static inline float activate_val(float gate,float up,float limit,bool oai,float alpha,float beta,bool situ,float gcap,float ucap) {
+        if(limit>0.f) {
+            up=std::min(std::max(up,-limit),limit);
+            gate=std::min(gate,limit);
+        }
+        if(situ) {
+            float sig=1.f/(1.f+std::exp(-gate));
+            float gc=gcap>0.f?gcap*std::tanh(gate/gcap):gate;
+            float uc=ucap>0.f?ucap*std::tanh(up/ucap):up;
+            return gc*sig*uc;
+        }
+        return oai?(gate/(1.f+std::exp(-alpha*gate)))*(up+beta):(gate/(1.f+std::exp(-gate)))*up;
+    }
 #if XTIER_AVX512
     // HC/IC: compile-time H and I for specialised shapes, 0 = runtime values.
     template<int M,int HC,int IC> void gate_rows(int node,int g,int begin,int end) {
@@ -808,6 +999,104 @@ template<int FMT> class Plan: public PlanBase {
         const float scale_gate=globals13[2*group_expert(g)],scale_up=globals13[2*group_expert(g)+1];
         const auto &s=shards[node];const auto &group=groups[g];const size_t slot=size_t(group.slot);
         const uint16_t *xs[M];for(int t=0;t<M;t++)xs[t]=input+size_t(group.token[t])*H;
+#if defined(__AVX512VL__) && defined(__AVX512VBMI__) && XTIER_VBMI_UNPACK
+        if constexpr(FMT==0&&M<=4) {
+            if(nvfp4_ymm) {
+                const uint8_t *gp=s.gate.get(),*up=s.up.get(),*sgp=s.sg.get(),*sup=s.su.get();
+                auto emit=[&](int r,int t,float gv,float uv) {
+                    float value=activate_val(gv*scale_gate,uv*scale_up,limit,oai,alpha,beta,situ,gcap,ucap);
+                    size_t at=(size_t(group.row)+t)*I+node*IN+r;
+                    if(down_bf16)reinterpret_cast<uint16_t*>(out_mid)[at]=tobf(value);
+                    else out_mid[at]=value;
+                };
+                if constexpr(M==1) {
+                    for(int r=begin;r<end;r+=2) {
+                        __m256 ag0=_mm256_setzero_ps(),au0=_mm256_setzero_ps(),ag1=_mm256_setzero_ps(),au1=_mm256_setzero_ps();
+                        const size_t b0=slot*IN+r,b1=b0+1;
+                        const uint8_t *g0=gp+b0*(H>>1),*u0=up+b0*(H>>1),*sg0=sgp+b0*(H>>4),*su0=sup+b0*(H>>4);
+                        const uint8_t *g1=gp+b1*(H>>1),*u1=up+b1*(H>>1),*sg1=sgp+b1*(H>>4),*su1=sup+b1*(H>>4);
+                        for(int c=0;c<H;c+=16) {
+                            __m256bh xv=(__m256bh)_mm256_loadu_si256((const __m256i*)(xs[0]+c));
+                            const int sb=c>>4,wb=c>>1;
+                            ag0=_mm256_dpbf16_ps(ag0,unpack_nvfp4_ymm(g0+wb,sg0[sb]),xv);
+                            au0=_mm256_dpbf16_ps(au0,unpack_nvfp4_ymm(u0+wb,su0[sb]),xv);
+                            ag1=_mm256_dpbf16_ps(ag1,unpack_nvfp4_ymm(g1+wb,sg1[sb]),xv);
+                            au1=_mm256_dpbf16_ps(au1,unpack_nvfp4_ymm(u1+wb,su1[sb]),xv);
+                        }
+                        alignas(16) float v[4];_mm_store_ps(v,hsum4_ps_ymm(ag0,ag1,au0,au1));
+                        emit(r,0,v[0],v[2]);emit(r+1,0,v[1],v[3]);
+                    }
+                    return;
+                } else if constexpr(M==2) {
+                    int r=begin;
+                    for(;r+4<=end;r+=4) {
+                        __m256 ag[4][2],au[4][2];
+                        for(int j=0;j<4;j++)for(int t=0;t<2;t++){ag[j][t]=_mm256_setzero_ps();au[j][t]=_mm256_setzero_ps();}
+                        const uint8_t *gw[4],*uw[4],*gs[4],*us[4];
+                        for(int j=0;j<4;j++){size_t b=slot*IN+r+j;gw[j]=gp+b*(H>>1);uw[j]=up+b*(H>>1);gs[j]=sgp+b*(H>>4);us[j]=sup+b*(H>>4);}
+                        for(int c=0;c<H;c+=16) {
+                            __m256bh x0=(__m256bh)_mm256_loadu_si256((const __m256i*)(xs[0]+c));
+                            __m256bh x1=(__m256bh)_mm256_loadu_si256((const __m256i*)(xs[1]+c));
+                            const int sb=c>>4,wb=c>>1;
+                            for(int j=0;j<4;j++) {
+                                __m256bh a=unpack_nvfp4_ymm(gw[j]+wb,gs[j][sb]);
+                                __m256bh b=unpack_nvfp4_ymm(uw[j]+wb,us[j][sb]);
+                                ag[j][0]=_mm256_dpbf16_ps(ag[j][0],a,x0);ag[j][1]=_mm256_dpbf16_ps(ag[j][1],a,x1);
+                                au[j][0]=_mm256_dpbf16_ps(au[j][0],b,x0);au[j][1]=_mm256_dpbf16_ps(au[j][1],b,x1);
+                            }
+                        }
+                        for(int t=0;t<2;t++) {
+                            alignas(16) float gv[4],uv[4];
+                            _mm_store_ps(gv,hsum4_ps_ymm(ag[0][t],ag[1][t],ag[2][t],ag[3][t]));
+                            _mm_store_ps(uv,hsum4_ps_ymm(au[0][t],au[1][t],au[2][t],au[3][t]));
+                            for(int j=0;j<4;j++)emit(r+j,t,gv[j],uv[j]);
+                        }
+                    }
+                    for(;r<end;r+=2) {
+                        __m256 ag[2][2],au[2][2];
+                        for(int j=0;j<2;j++)for(int t=0;t<2;t++){ag[j][t]=_mm256_setzero_ps();au[j][t]=_mm256_setzero_ps();}
+                        for(int c=0;c<H;c+=16) {
+                            __m256bh x0=(__m256bh)_mm256_loadu_si256((const __m256i*)(xs[0]+c));
+                            __m256bh x1=(__m256bh)_mm256_loadu_si256((const __m256i*)(xs[1]+c));
+                            const int sb=c>>4,wb=c>>1;
+                            for(int j=0;j<2;j++) {
+                                size_t b=slot*IN+r+j;
+                                __m256bh a=unpack_nvfp4_ymm(gp+b*(H>>1)+wb,sgp[b*(H>>4)+sb]);
+                                __m256bh bu=unpack_nvfp4_ymm(up+b*(H>>1)+wb,sup[b*(H>>4)+sb]);
+                                ag[j][0]=_mm256_dpbf16_ps(ag[j][0],a,x0);ag[j][1]=_mm256_dpbf16_ps(ag[j][1],a,x1);
+                                au[j][0]=_mm256_dpbf16_ps(au[j][0],bu,x0);au[j][1]=_mm256_dpbf16_ps(au[j][1],bu,x1);
+                            }
+                        }
+                        for(int t=0;t<2;t++) {
+                            alignas(16) float v[4];_mm_store_ps(v,hsum4_ps_ymm(ag[0][t],ag[1][t],au[0][t],au[1][t]));
+                            emit(r,t,v[0],v[2]);emit(r+1,t,v[1],v[3]);
+                        }
+                    }
+                    return;
+                } else {
+                    for(int r=begin;r<end;r+=2) {
+                        __m256 ag[2][M],au[2][M];
+                        for(int j=0;j<2;j++)for(int t=0;t<M;t++){ag[j][t]=_mm256_setzero_ps();au[j][t]=_mm256_setzero_ps();}
+                        for(int c=0;c<H;c+=16) {
+                            __m256bh xv[M];for(int t=0;t<M;t++)xv[t]=(__m256bh)_mm256_loadu_si256((const __m256i*)(xs[t]+c));
+                            const int sb=c>>4,wb=c>>1;
+                            for(int j=0;j<2;j++) {
+                                size_t b=slot*IN+r+j;
+                                __m256bh a=unpack_nvfp4_ymm(gp+b*(H>>1)+wb,sgp[b*(H>>4)+sb]);
+                                __m256bh bu=unpack_nvfp4_ymm(up+b*(H>>1)+wb,sup[b*(H>>4)+sb]);
+                                for(int t=0;t<M;t++){ag[j][t]=_mm256_dpbf16_ps(ag[j][t],a,xv[t]);au[j][t]=_mm256_dpbf16_ps(au[j][t],bu,xv[t]);}
+                            }
+                        }
+                        for(int t=0;t<M;t++) {
+                            alignas(16) float v[4];_mm_store_ps(v,hsum4_ps_ymm(ag[0][t],ag[1][t],au[0][t],au[1][t]));
+                            emit(r,t,v[0],v[2]);emit(r+1,t,v[1],v[3]);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+#endif
         // Rows per iteration: 2 up to M=4 (and M<=XTIER_WIDE_ROWS_M with 2x2xM accumulators
         // still in registers), 1 beyond. Row results do not depend on R.
         constexpr int R=(M<=4||M<=XTIER_WIDE_ROWS_M)?2:1;
@@ -855,6 +1144,36 @@ template<int FMT> class Plan: public PlanBase {
         const uint16_t *__restrict const in_mid=reinterpret_cast<const uint16_t*>(mid);const float scale=globals2[e];
         float *__restrict const out=destination?destination:output;
         float route[M];int token[M];for(int t=0;t<M;t++){route[t]=group.route[t];token[t]=group.token[t];}
+#if defined(__AVX512VL__) && defined(__AVX512VBMI__) && XTIER_VBMI_UNPACK
+        if constexpr(FMT==0&&M<=4) {
+            if(nvfp4_ymm&&((end-begin)&3)==0) {
+                const uint8_t *dp=s.down.get(),*sdp=s.sd.get();
+                for(int r=begin;r<end;r+=4) {
+                    __m256 acc[4][M];
+                    for(int j=0;j<4;j++)for(int t=0;t<M;t++)acc[j][t]=_mm256_setzero_ps();
+                    const uint8_t *dw[4],*ds[4];
+                    for(int j=0;j<4;j++){size_t b=slot*HN+r+j;dw[j]=dp+b*(I>>1);ds[j]=sdp+b*(I>>4);}
+                    for(int c=0;c<I;c+=16) {
+                        __m256bh xv[M];
+                        for(int t=0;t<M;t++)xv[t]=(__m256bh)_mm256_loadu_si256((const __m256i*)(in_mid+(size_t(group.row)+t)*I+c));
+                        const int sb=c>>4,wb=c>>1;
+                        for(int j=0;j<4;j++) {
+                            __m256bh w=unpack_nvfp4_ymm(dw[j]+wb,ds[j][sb]);
+                            for(int t=0;t<M;t++)acc[j][t]=_mm256_dpbf16_ps(acc[j][t],w,xv[t]);
+                        }
+                    }
+                    for(int t=0;t<M;t++) {
+                        alignas(16) float v[4];
+                        _mm_store_ps(v,hsum4_ps_ymm(acc[0][t],acc[1][t],acc[2][t],acc[3][t]));
+                        const float sr=scale*route[t];
+                        float *dst=out+size_t(token[t])*H+node*HN+r;
+                        for(int j=0;j<4;j++)dst[j]+=v[j]*sr;
+                    }
+                }
+                return;
+            }
+        }
+#endif
         constexpr int R=M<=4?XTIER_DOWN_R4:(M<=XTIER_WIDE_ROWS_M?2:1);
         for(int r=begin;r<end;r+=R) {
             __m512 acc[R][M];for(int j=0;j<R;j++)for(int t=0;t<M;t++)acc[j][t]=_mm512_setzero_ps();
@@ -1202,8 +1521,64 @@ template<int FMT> class Plan: public PlanBase {
         long long v=_mm256_extract_epi64(acc,0)+_mm256_extract_epi64(acc,3);asm volatile("" : : "r"(v) : "memory");
 #endif
     }
+    void prestash_worker(int node,int lane,int lanes) {
+        const size_t H=hidden,I=inter,IN=I/nodes,HN=H/nodes;
+        const auto &s=shards[node];
+        const size_t sizes[6]={IN*(H>>weight_shift),IN*(H>>weight_shift),IN*(H>>scale_shift),IN*(H>>scale_shift),HN*(I>>weight_shift),HN*(I>>scale_shift)};
+        const uint8_t *base[6]={s.gate.get(),s.up.get(),s.sg.get(),s.su.get(),s.down.get(),s.sd.get()};
+        constexpr size_t STRIPE=65536;
+#if XTIER_AVX512
+        __m512i acc=_mm512_setzero_si512();
+#else
+        __m256i acc=_mm256_setzero_si256();
+#endif
+        for(int k=0;k<prestash_n;k++) {
+            if(pool->prestash_aborted())break;
+            const int e=prestash_list[k];
+            if(e<0||e>=experts)continue;
+            const int sl=slot_of[e];
+            if(sl<0)continue;
+            for(int p=0;p<6;p++) {
+                if(pool->prestash_aborted())goto done_prestash;
+                const size_t nb=sizes[p];
+                const size_t b0=nb*size_t(lane)/size_t(lanes),b1=nb*size_t(lane+1)/size_t(lanes);
+                const uint8_t *ptr=base[p]+size_t(sl)*nb;
+                for(size_t off=b0;off<b1;off+=STRIPE) {
+                    if(pool->prestash_aborted())goto done_prestash;
+                    const size_t end=std::min(b1,off+STRIPE);
+                    size_t o=off;
+#if XTIER_AVX512
+                    for(;o+256<=end;o+=256) {
+                        _mm_prefetch(reinterpret_cast<const char*>(ptr+o+1024),_MM_HINT_T1);
+                        __m512i v0=_mm512_loadu_si512(ptr+o);
+                        __m512i v1=_mm512_loadu_si512(ptr+o+64);
+                        __m512i v2=_mm512_loadu_si512(ptr+o+128);
+                        __m512i v3=_mm512_loadu_si512(ptr+o+192);
+                        acc=_mm512_xor_si512(acc,_mm512_xor_si512(_mm512_xor_si512(v0,v1),_mm512_xor_si512(v2,v3)));
+                    }
+#else
+                    for(;o+128<=end;o+=128) {
+                        _mm_prefetch(reinterpret_cast<const char*>(ptr+o+512),_MM_HINT_T1);
+                        __m256i v0=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr+o));
+                        __m256i v1=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr+o+32));
+                        __m256i v2=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr+o+64));
+                        __m256i v3=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr+o+96));
+                        acc=_mm256_xor_si256(acc,_mm256_xor_si256(_mm256_xor_si256(v0,v1),_mm256_xor_si256(v2,v3)));
+                    }
+#endif
+                }
+            }
+        }
+done_prestash:
+#if XTIER_AVX512
+        long long sink=_mm512_reduce_add_epi64(acc);asm volatile("" : : "r"(sink) : "memory");
+#else
+        long long sink=_mm256_extract_epi64(acc,0)+_mm256_extract_epi64(acc,3);asm volatile("" : : "r"(sink) : "memory");
+#endif
+    }
     void task(int node,int lane,int lanes) {
         if(phase==0) {if(lane==0&&source13)initialize_shard(node);return;}   // no sources: the caller fills them
+        if(phase==3) {prestash_worker(node,lane,lanes);return;}
         if(read_only){read_rows(node,lane,lanes);return;}
         if(hidden==2560&&inter==640)run<2560,640>(node,lane,lanes);        // Qwen3.8 Flash Next
         else if(hidden==5120&&inter==2304)run<5120,2304>(node,lane,lanes); // DeepSeek V4.1 Flash
@@ -1213,14 +1588,14 @@ template<int FMT> class Plan: public PlanBase {
         else run<0,0>(node,lane,lanes);
     }
 
-    void dispatch(int p) {
+    void dispatch(int p,bool use_smt=true) {
         for(auto &c:next_row)c.v.store(0,std::memory_order_relaxed);
 #if XTIER_LANE_TIMING
         pool->tag=p;
 #endif
         phase=p;pool->dispatch(this,[](void *self,int node,int lane,int lanes){
             static_cast<Plan*>(self)->task(node,lane,lanes);
-        });
+        },use_smt);
     }
 
 public:
@@ -1269,6 +1644,7 @@ public:
             s.down=alloc(S*HN*(I>>weight_shift),mem);s.sd=alloc(S*HN*(I>>scale_shift),mem);
         }
         if(const char *v=std::getenv("XTIER_DOWN_BF16"))down_bf16=std::string(v)=="1";
+        if(const char *v=std::getenv("XTIER_NVFP4_YMM"))nvfp4_ymm=std::string(v)!="0";
         if(const char *v=std::getenv("XTIER_DYNAMIC"))dynamic=std::stoi(v);
         if(dynamic<0||dynamic>2)throw std::runtime_error("XTIER_DYNAMIC must be 0, 1 or 2");
         if(const char *v=std::getenv("XTIER_GATE_GRAIN"))gate_grain=std::stoi(v);
@@ -1291,7 +1667,7 @@ public:
         decode_mid.reset(static_cast<float*>(std::aligned_alloc(64,decode_bytes)));
         if(!decode_mid)throw std::bad_alloc();
         std::memset(decode_mid.get(),0,decode_bytes);
-        std::lock_guard<std::mutex> lock(pool->call_lock);dispatch(0);
+        std::lock_guard<std::mutex> lock(pool->call_lock);dispatch(0,false);
     }
     int forward(int tokens,int k,const uint16_t *x,const int32_t *ids,const float *rw,float *y) {
         return run(tokens,k,x,ids,rw,y,false);
@@ -1299,6 +1675,19 @@ public:
     // The decode path's forward (the CUDA bridge's slots: decode steps, verify windows, short prompts): XTIER_TAIL_SKIP
     int forward_decode(int tokens,int k,const uint16_t *x,const int32_t *ids,const float *rw,float *y) override {
         return run(tokens,k,x,ids,rw,y,true);
+    }
+    int prestash_l3(const int32_t *exps,int count,const uint32_t *watch_next,const uint32_t *watch_self) override {
+        if(cold_store||!exps||count<=0)return 0;
+        std::unique_lock<std::mutex> guard(call_lock,std::try_to_lock);
+        if(!guard.owns_lock())return 0;
+        std::unique_lock<std::mutex> slock(pool->call_lock,std::try_to_lock);
+        if(!slock.owns_lock())return 0;
+        prestash_n=std::min(count,16);
+        for(int j=0;j<prestash_n;j++)prestash_list[j]=exps[j];
+        phase=3;
+        return pool->dispatch_prestash(this,[](void *self,int node,int lane,int lanes){
+            static_cast<Plan*>(self)->task(node,lane,lanes);
+        },watch_next,watch_self);
     }
     int run(int tokens,int k,const uint16_t *x,const int32_t *ids,const float *rw,float *y,bool decode) {
         std::unique_lock<std::mutex> guard(call_lock,std::try_to_lock);
@@ -1399,8 +1788,9 @@ public:
         std::lock_guard<std::mutex> shared_lock(pool->call_lock);
         mid=m<=DECODE_M?decode_mid.get():pool->intermediate(size_t(rows)*inter);
         pool->set_decode(m<=DECODE_M);
-        auto a=std::chrono::steady_clock::now();dispatch(1);
-        auto b=std::chrono::steady_clock::now();dispatch(2);
+        const bool use_smt=(m>DECODE_M)||(rows>=pool->smt_thresh());
+        auto a=std::chrono::steady_clock::now();dispatch(1,use_smt);
+        auto b=std::chrono::steady_clock::now();dispatch(2,use_smt);
         auto c=std::chrono::steady_clock::now();
         last_times[0]=std::chrono::duration<double,std::micro>(b-a).count();
         last_times[1]=std::chrono::duration<double,std::micro>(c-b).count();
@@ -1739,6 +2129,10 @@ int XTIER_API(xtier_forward)(void *plan,int m,int k,const uint16_t *x,const int3
 int XTIER_API(xtier_forward_decode)(void *plan,int m,int k,const uint16_t *x,const int32_t *ids,const float *rw,float *y) {
     try {if(!plan)throw std::runtime_error("Null plan");return static_cast<Handle*>(plan)->plan->forward_decode(m,k,x,ids,rw,y);}
     catch(const std::exception &e){last_error=e.what();return -1;}
+}
+int XTIER_API(xtier_prestash_l3)(void *plan,const int32_t *experts,int count,const uint32_t *watch_next,const uint32_t *watch_self) {
+    try {if(!plan)return 0;return static_cast<Handle*>(plan)->plan->prestash_l3(experts,count,watch_next,watch_self);}
+    catch(...){return 0;}
 }
 void XTIER_API(xtier_tail_stats)(void *plan,double *out) {if(plan&&out)static_cast<Handle*>(plan)->plan->tail_stats(out);}
 void *XTIER_API(xtier_retain)(void *plan) {

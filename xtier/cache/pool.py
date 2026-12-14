@@ -117,6 +117,53 @@ def _pack(X, IDS, ROUTE, ACT, TABLE, SX, SIDS, SROUTE, SORIG, USED, RANK, RSLOT,
 
 
 @triton.jit
+def _record_globaltimer(TS, IDX):
+    t = tl.inline_asm_elementwise(asm="mov.u64 $0, %globaltimer;", constraints="=l", args=[], dtype=tl.uint64,
+                                  is_pure=False, pack=1)
+    tl.store(TS + IDX, t)
+
+
+@triton.jit
+def _accum_wait_ns(TS, ACC):
+    t0 = tl.load(TS)
+    t1 = tl.load(TS + 1)
+    dt = tl.where(t1 >= t0, t1 - t0, 0).to(tl.uint64)
+    tl.atomic_add(ACC, dt)
+    tl.atomic_add(ACC + 1, 1)
+    if dt < 3000:   # < 3 us -> CPU already finished before GPU reached wait (cpu_early)
+        tl.atomic_add(ACC + 2, 1)
+
+
+def _wait_telemetry_enabled():
+    return os.environ.get('XTIER_TELEMETRY_WAIT', '0') == '1'
+
+
+_wait_buf = {}
+
+
+def _get_wait_buf(device):
+    b = _wait_buf.get(device)
+    if b is None:
+        b = _wait_buf[device] = (
+            torch.zeros(2, dtype=torch.uint64, device=device),
+            torch.zeros(3, dtype=torch.uint64, device=device),
+        )
+    return b
+
+
+def wait_telemetry_stats(device=None):
+    """(calls, mean_wait_us, cpu_early_pct) when XTIER_TELEMETRY_WAIT=1, else (0, 0.0, 0.0)."""
+    if not _wait_buf:
+        return 0, 0.0, 0.0
+    _, acc = next(iter(_wait_buf.values())) if device is None else _wait_buf[device]
+    vals = acc.cpu().tolist()
+    calls = int(vals[1])
+    if calls <= 0:
+        return 0, 0.0, 0.0
+    return calls, vals[0] / (calls * 1000.0), 100.0 * vals[2] / calls
+
+
+@triton.jit
 def _commit(RING_P, SEQS, STATE, TABLE, OWNER, E, NR: tl.constexpr):
     """Window start: apply posted swaps in parallel across 256 lanes. Publish before evict with an explicit CTA
     barrier: within a single publish or evict batch, copy_after_applied + busy[slot] guarantee distinct (layer, slot)
@@ -823,7 +870,14 @@ class LayerPool:
         if fn is not None:
             _between[0] = None
             fn()
+        telem = _wait_telemetry_enabled()
+        if telem:
+            ts_buf, acc_buf = _get_wait_buf(sc['gout'].device)
+            _record_globaltimer[(1,)](ts_buf, 0)
         self.mailbox.signal(stream, m, k, 2)
+        if telem:
+            _record_globaltimer[(1,)](ts_buf, 1)
+            _accum_wait_ns[(1,)](ts_buf, acc_buf)
         out_ptr = Pointer(out, torch.bfloat16 if out_bf16 else torch.float32)
         _unpack[(triton.cdiv(m * self.H, BLOCK),)](Pointer(sout, torch.float32), sc['gout'], out_ptr,
                                                    m * self.H, BLOCK, SCALE=float(scale),
@@ -901,7 +955,10 @@ def fill_all():
         _glob['prepared'] = True
     if os.environ.get('XTIER_CACHE_ADAPT', '1') != '0' and partial:
         every, budget = int(os.environ.get('XTIER_CACHE_EVERY', '4')), int(os.environ.get('XTIER_CACHE_SWAPS', '16'))
-        decay, gain = float(os.environ.get('XTIER_CACHE_DECAY', '0.7')), float(os.environ.get('XTIER_CACHE_MIN_GAIN', '1.5'))
+        tinylfu = os.environ.get('XTIER_CACHE_TINYLFU', '1') != '0'
+        default_decay = '0.94' if tinylfu else '0.7'
+        decay = float(os.environ.get('XTIER_CACHE_DECAY', default_decay))
+        gain = float(os.environ.get('XTIER_CACHE_MIN_GAIN', '1.5'))
         lib = partial[0].mailbox.lib
         for pool in partial:
             arena = (C.c_void_p * 4)(*[a.data_ptr() for a in pool.arena])
@@ -909,6 +966,11 @@ def fill_all():
             if lib.xtier_mailbox_pool_attach(pool.mailbox.bridge, pool.index, pool.S, pool.active, pool.E,
                                              C.cast(arena, C.c_void_p), C.cast(res, C.c_void_p)) < 0:
                 raise RuntimeError(pool.mailbox.error())
+            ranking = Profile.ranking(pool.layer_id, pool.E)
+            if ranking:
+                rk = (C.c_int32 * len(ranking))(*ranking)
+                if lib.xtier_mailbox_pool_seed(pool.index, C.cast(rk, C.c_void_p), len(ranking)) < 0:
+                    raise RuntimeError(pool.mailbox.error())
         _glob['adapt'] = (lib, every, budget, decay, gain)
         from xtier.cache import second
         second.attach(partial)

@@ -29,18 +29,36 @@ def predict(tokens, ctx, draft=False):
 
 
 assert grid(6800) <= 6800 < grid(6800) * 2 ** (1 / 8) and grid(4096) == 4096
-# a new session's first prefill: the warm-up's 6.8K prompt scaled up, not the long session's 7 GiB
+# a new session's first prefill: the warm-up's 6.8K prompt scaled linearly + additive context, not the long session's 7 GiB
 short = predict(6700, 6700)
-assert abs(short - 1.5 * (6700 / grid(6800)) ** 2 * 1.25) < 1e-9, short
 long = predict(4400, 495000)
-assert long >= 6.9 * 1.25 and short < 0.3 * long, (short, long)
-# a need bounds every forward no larger in size and context, unscaled
-assert abs(predict(4400, 200000) - 7.0 * 1.25) < 1e-9 and abs(predict(300, 300) - 0.3 * 1.25) < 1e-9
-# the tightest bound counts: the long session's needs bound a short prompt too, but the warm-up's are lower
-assert abs(predict(2400, 2400) - 0.8 * 1.25) < 1e-9
-# beyond 2x of every need seen (size times context), unknown contexts, the draft worker: nothing bounds it
-assert predict(20000, 20000) is None and predict(340, None) is None and predict(340, 340, draft=True) is None
-assert predict(6800 * 1.5, 6800 * 1.5) is None   # 2.6x the warm-up's prompt on its grid key, 2.3x the long turns' size
+assert long >= 6.9 * 1.25 and short < 0.35 * long, (short, long)
+# a need bounds smaller forwards cleanly, and short prompts stay tiny
+assert predict(300, 300) <= 0.3 * 1.25 + 1e-6
+assert predict(2400, 2400) <= 0.8 * 1.25 + 1e-6
+# unseen large prefills (> small) and unknown contexts still return None conservatively; draft stays isolated from target seen
+assert predict(20000, 20000) is None and predict(340, None) is None and predict(5000, 5000, draft=True) is None
+# cold-start small prompts (<= small) get a conservative finite prior instead of dumping all elastic slots
+g_cold = object.__new__(elastic.Governor)
+g_cold.seen, g_cold.recent, g_cold.small, g_cold.margin, g_cold.extrapolate, g_cold.debug = {}, [], 1024, 1.25, 2.0, False
+for tok in (57, 105, 206, 687):
+    p = g_cold.predict(tok, False, tok)
+    assert p is not None and 0.2 * GIB <= p <= 4.0 * GIB, (tok, p)
+    pd = g_cold.predict(tok, True, tok)
+    assert pd is not None and 0.2 * GIB <= pd <= 1.5 * GIB, (tok, pd)
+assert g_cold.predict(4096, False, 4096) is None
+# decoupled token vs context: a 42K cold prefill must NOT force a 687-tok cached turn at 42.6K ctx to predict 17+ GiB
+g_agent = object.__new__(elastic.Governor)
+g_agent.seen, g_agent.recent, g_agent.small, g_agent.margin, g_agent.extrapolate, g_agent.debug = {}, [], 1024, 1.25, 2.0, False
+g_agent.learn(41988, False, 17.3 * GIB, 41988)
+p_turn = g_agent.predict(687, False, 42671)
+assert p_turn is not None and p_turn < 4.5 * GIB, p_turn / GIB
+g_agent.learn(687, False, 1.4 * GIB, 42671)
+p_turn_120k = g_agent.predict(800, False, 120000)
+assert p_turn_120k is not None and p_turn_120k < 4.0 * GIB, p_turn_120k / GIB
+# a real 48K chunk at 500K ctx still predicts >= 22 GiB (100% OOM-safe)
+p_big = g_agent.predict(49152, False, 500000)
+assert p_big is not None and p_big >= 22.0 * GIB, p_big / GIB
 # the small forwards' needs for the growth buffer
 assert g.recent == [0.3 * GIB, 0.8 * GIB, 5.0 * GIB]
 # at most 1024 sizes and contexts are kept, the oldest go

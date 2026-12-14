@@ -21,7 +21,7 @@ COLD_PATHS = [f'/data/fast/cold{i}/xtier-cold' for i in (1, 2, 3, 4)]
 # learnt 13-20 GiB for a 48K forward, 10.6 for 32K, 9-10 for 22K). Measured at 48K + 35: a 520K prompt, two requests
 # filling the 512K pool and two agent_bench rounds without an out-of-memory error, 69.0 of 71.7 GiB at the peak;
 # 32K + 43 and 22K + 50 read 520K prompts too. More slots than this are started as this many.
-CHUNK_SLOTS = {'49152': 37, '32768': 44, '22528': 50, '20480': 50, '16384': 50}
+CHUNK_SLOTS = {'65536': 27, '49152': 37, '32768': 44, '22528': 50, '20480': 50, '16384': 50}
 # Tokens of the KV pool of all requests together (KV_POOL, the run script's --max-total-tokens), with the packs. The
 # server runs 4 requests at a time since 2026-11-12 (an agent and its sub-agents), and in a pool of one context what
 # the sub-agents read evicts the main session's cached prompt. 1,673 bytes a token: 0.86 GiB for the 512K tokens above
@@ -68,11 +68,11 @@ MODEL = {
          'choices': [['4', '4 GiB · 实测'], ['8', '8 GiB'], ['16', '16 GiB']]},
         elastic_option('on', 'decode 时多 13–15 槽 / 层（至多 68），agent 每步 −4%（10-26）；超过约 66 槽 GPU 一侧成瓶颈'),
         {'key': 'slots', 'label': '热专家槽 / 层', 'default': '37',
-         'choices': [['37', '37 · 实测 · 配 48K 分块'], ['44', '44 · 配 32K 分块'], ['47', '47'], ['50', '50 · 配 22K 及以下分块']],
+         'choices': [['27', '27 · 配 64K 分块'], ['37', '37 · 实测 · 配 48K 分块'], ['44', '44 · 配 32K 分块'], ['47', '47'], ['50', '50 · 配 22K 及以下分块']],
          'hint': '读长提示时每层常备的槽数；decode 时弹性热专家把分块用的显存还回来，补到 68 槽',
          'off_when': [{'packs': 'off'}]},
         {'key': 'chunk', 'label': 'Prefill 分块', 'default': '49152',
-         'choices': [['49152', '48K · 实测'], ['32768', '32K'], ['22528', '22K'], ['20480', '20K'], ['16384', '16K']],
+         'choices': [['65536', '64K · 1 块冷预填'], ['49152', '48K · 实测'], ['32768', '32K'], ['22528', '22K'], ['20480', '20K'], ['16384', '16K']],
          'hint': '每读一块都要把各层不在热专家槽里的专家传上显卡，约 2.5 秒，和块的大小无关；块越大，这段时间摊给越多 token：'
                  '48K 比 22K 冷 prefill 快约 30%，decode 不变（11-11 实测）。一块的 forward 要的显存从热专家槽里让：'
                  '48K 配 35 槽、32K 配 43 槽、22K 配 50 槽', 'off_when': [{'packs': 'off'}]},
@@ -109,7 +109,7 @@ MODEL = {
                 for c, n in CHUNK_SLOTS.items() for s in ('44', '47', '50') if int(s) > n],
               *[{'when': {'packs': 'on', 'elastic': 'off', 'chunk': c}, 'warn': True,
                  'text': f'弹性热专家关着：decode 只有 {CHUNK_SLOTS[c]} 槽（开着补到 68），会变慢；要关弹性请用 22K 分块配 50 槽'}
-                for c in ('49152', '32768')],
+                for c in ('65536', '49152', '32768')],
               {'when': {'cold': '10'}, 'warn': True,
                'text': '冷专家 10%：27 GiB 专家放 4 块 NVMe；实测 decode 约 −5%，长 prefill 约 −12%，增量 prefill 首字约 1.1 s（不卸载 0.8 s）'},
               {'when': {'cold': '20'}, 'warn': True,

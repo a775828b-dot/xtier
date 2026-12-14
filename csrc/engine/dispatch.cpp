@@ -33,6 +33,7 @@ struct Impl {
     int (*read_probe)(void*,int,int,const uint16_t*,const int32_t*,const float*,float*);
     int (*forward)(void*,int,int,const uint16_t*,const int32_t*,const float*,float*);
     int (*forward_decode)(void*,int,int,const uint16_t*,const int32_t*,const float*,float*);
+    int (*prestash_l3)(void*,const int32_t*,int,const uint32_t*,const uint32_t*);
     void (*tail_stats)(void*,double*);
     void *(*retain)(void*);
     void (*destroy)(void*);
@@ -91,7 +92,8 @@ const Impl *load(const char *isa) {
             bind(h,p,"xtier_slot_table",m.slot_table)&&bind(h,p,"xtier_slot_pieces",m.slot_pieces)&&
             bind(h,p,"xtier_cold_attach",m.cold_attach)&&bind(h,p,"xtier_slot_pin",m.slot_pin)&&
             bind(h,p,"xtier_slot_unpin",m.slot_unpin)&&bind(h,p,"xtier_cold_plan_stats",m.cold_plan_stats)&&
-            bind(h,p,"xtier_forward_decode",m.forward_decode)&&bind(h,p,"xtier_tail_stats",m.tail_stats);
+            bind(h,p,"xtier_forward_decode",m.forward_decode)&&bind(h,p,"xtier_prestash_l3",m.prestash_l3)&&
+            bind(h,p,"xtier_tail_stats",m.tail_stats);
     if(!ok)return nullptr;
     m.name=isa;
     return &m;
@@ -162,6 +164,9 @@ int xtier_forward(void *plan,int m,int k,const uint16_t *x,const int32_t *ids,co
 }
 int xtier_forward_decode(void *plan,int m,int k,const uint16_t *x,const int32_t *ids,const float *rw,float *y) {
     auto p=impl();return p?p->forward_decode(plan,m,k,x,ids,rw,y):-1;
+}
+int xtier_prestash_l3(void *plan,const int32_t *experts,int count,const uint32_t *watch_next,const uint32_t *watch_self) {
+    auto p=impl();return p?p->prestash_l3(plan,experts,count,watch_next,watch_self):0;
 }
 void xtier_tail_stats(void *plan,double *out){if(auto p=impl())p->tail_stats(plan,out);}
 void *xtier_retain(void *plan){auto p=impl();return p?p->retain(plan):nullptr;}

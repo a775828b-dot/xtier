@@ -36,6 +36,7 @@ int xtier_mailbox_pool_stats(void *bridge, double *statistics);
 // window, decay, minimum gain).
 int xtier_mailbox_pool_ring(void **pointers);
 int xtier_mailbox_pool_attach(void *bridge, int layer, int slots, int active, int experts, void **arena, const int *resident);
+int xtier_mailbox_pool_seed(int layer, const int *ranking, int count);
 int xtier_mailbox_pool_start(int every, int budget, float decay, float min_gain);
 // Prompt warm-up (XTIER_CACHE_PROMPT, cache/pool.py record_prompt): pool_prompt hands a prefill's route counts (host) to the
 // policy on the stream; pool_warm sets how they blend in and what they may swap.

@@ -13,8 +13,8 @@
                              (with cold experts a layer's RAM slots from the cold store), all of them read and checked
                              before the server comes up (backend/direct.py; XTIER_LOAD_DIGEST=1 logs each layer's digest)
   XTIER_PREBUILD=1           build the FlashInfer modules requests would build before loading the model (prebuild.py)
-  XTIER_DECODE_MAX=64       calls of up to this many tokens use the mailbox (CUDA-graph capturable); larger ones
-                             are prefill
+  XTIER_DECODE_MAX=64       calls of up to this many tokens use the mailbox (CUDA-graph capturable, zero host sync);
+                             larger ones are prefill
   XTIER_SLOT_TOKENS=24       tokens of one decode call (a mailbox slot) at the most: the requests of a decode step
                              share calls, so two requests' 12 verify rows are one call and an expert both route to is
                              computed once (8: calls of 8 tokens, as before 2026-11-12). Within the 128 routes a

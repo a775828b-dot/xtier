@@ -101,6 +101,9 @@ int xtier_forward(void *plan, int m, int k, const uint16_t *x, const int32_t *id
 // as -1 (served on the GPU) are not computed here; their weights still count for the ranks.
 int xtier_forward_decode(void *plan, int m, int k, const uint16_t *x, const int32_t *ids,
                           const float *routing, float *y);
+// Interruptible L3 pre-stash of `count` experts' weights on physical cores during the GPU attention window.
+// Polls *watch_next and *watch_self (if non-null) and aborts within ~1 us if either becomes 1. Returns 1 if aborted, 0 otherwise.
+int xtier_prestash_l3(void *plan, const int32_t *experts, int count, const uint32_t *watch_next, const uint32_t *watch_self);
 // out[3]: the decode-path calls XTIER_TAIL_SKIP looked at, the distinct experts they routed to, the ones it left out.
 void xtier_tail_stats(void *plan, double *out);
 // Query only from the sequential caller after a completed forward, not concurrently.

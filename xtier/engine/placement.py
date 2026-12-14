@@ -17,14 +17,18 @@ With TP the placement waits for the first MoE layer (the rank is known only then
 so the plugin does not place the process before (see plugin.load).
 """
 
+import ctypes
 import logging
 import os
 
 from xtier import config
 from xtier.engine import worker_cpus
+from xtier.engine.memory import memory_nodes
 
 logger = logging.getLogger(__name__)
 _applied = []
+_SYS_SET_MEMPOLICY = 238   # x86_64
+_MPOL_INTERLEAVE = 3
 
 
 def _format(cpus) -> str:
@@ -121,6 +125,35 @@ def deferred() -> bool:
     return bool(os.environ.get('XTIER_TP_NODES'))
 
 
+def _apply_host_numa_interleave(rank_nodes=None) -> str:
+    """Interleave default host allocations across NUMA nodes excluding node 0 on >=4-node hosts so
+    OS/page-cache/Python/driver allocations do not exhaust node 0 and trigger swap. Expert weight shards
+    override this per shard with mbind(MPOL_PREFERRED, 1<<node)."""
+    if (os.environ.get('XTIER_HOST_NUMA_INTERLEAVE') or '1').strip().lower() in ('0', 'off', 'false', 'no'):
+        return 'disabled'
+    spec = (os.environ.get('XTIER_HOST_NUMA_MASK') or '').strip()
+    if spec:
+        if spec.lower().startswith('0x'):
+            mask_val = int(spec, 16)
+        else:
+            mask_val = sum(1 << n for n in config.cpulist(spec) if 0 <= n < 64)
+        nodes = [n for n in range(64) if (mask_val >> n) & 1]
+    else:
+        avail = sorted(set(memory_nodes()) & set(rank_nodes)) if rank_nodes is not None else sorted(memory_nodes())
+        if len(avail) < 4:
+            return 'unchanged'
+        # Protect the lowest node (typically NUMA node 0 where OS/kernel/background I/O concentrates)
+        nodes = avail[1:]
+        mask_val = sum(1 << n for n in nodes if 0 <= n < 64)
+    if not mask_val:
+        return 'unchanged'
+    mask = ctypes.c_ulong(mask_val)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.syscall(_SYS_SET_MEMPOLICY, _MPOL_INTERLEAVE, ctypes.byref(mask), ctypes.c_ulong(65)) != 0:
+        return f'skipped(errno={ctypes.get_errno()})'
+    return f'interleave({_format(nodes)})'
+
+
 def apply(threads: int, rank: int = 0, size: int = 1) -> None:
     """Once per process, before the first expert worker starts."""
     if _applied:
@@ -153,6 +186,7 @@ def apply(threads: int, rank: int = 0, size: int = 1) -> None:
                 os.sched_setaffinity(int(tid), cpus)
             except OSError:
                 pass  # thread exited
+    mempol = _apply_host_numa_interleave(mine)
     where = f'TP rank {rank}/{size}, NUMA nodes {_format(mine)}, ' if mine is not None else ''
-    logger.info('xtier: %s%d expert workers, dispatcher CPU %d, other threads %s', where, threads, dispatcher,
-                f'on {len(cpus)} CPUs' if cpus else 'unchanged')
+    logger.info('xtier: %s%d expert workers, dispatcher CPU %d, other threads %s, host mempolicy %s', where, threads,
+                dispatcher, f'on {len(cpus)} CPUs' if cpus else 'unchanged', mempol)

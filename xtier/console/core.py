@@ -205,28 +205,41 @@ def models_ok(port, timeout=2.0):
     return _get_ok(f'http://127.0.0.1:{port}/v1/models', timeout)
 
 
-# the warm-up prompts: this sentence (about 17 tokens) repeated, sized for the hybrid, split and GPU prefill regimes
+# the warm-up prompts: this sentence (about 17 tokens) repeated, sized for short decode, hybrid, GPU prefill, and cached extend
 _WARM_TEXT = 'The console sends a few requests through the server before it reports the model online. '
-WARM_REPEATS = (20, 150, 400)
+WARM_REPEATS = (2, 20, 150, 400)
 
 
 def warm_up(port, served, deadline, cancelled=None):
-    """Sampled chat requests of about 340, 2,500 and 6,800 prompt tokens, one after the other, each to its end. They run
-    what /health's one-token generation does not reach, and so what a server builds on its first use: FlashInfer's
-    sampling module, the kernels of each prefill regime, Triton kernels changed since the last start. With a cold JIT
-    cache that is a minute or more (10-26: the first client request after a start waited 88 s). Until the monotonic
-    deadline; returns '' or why a request failed (the server stays up either way)."""
+    """Sampled chat requests of about 32, 340, 2,500 (+ a cached-prefix turn on the 2,500 prefix) and 6,800 prompt
+    tokens, one after the other. They run what /health's one-token generation does not reach: FlashInfer's sampling
+    module, zero-sync short prefill, cached-prefix extend (e.g. mHC/Sinkhorn/MLA extend Triton kernels), GPU prefill,
+    and enough decode steps on the final turn to pre-grow elastic GPU cache slots before the first user request. Until
+    the monotonic deadline; returns '' or why a request failed."""
     is_cancelled = cancelled or (lambda: False)
-    for tag, repeat in zip('ABC', WARM_REPEATS):
-        if is_cancelled():
-            return ''
-        body = {'model': served, 'max_tokens': 8, 'temperature': 1.0, 'top_p': 0.95, 'top_k': 40,
-                'messages': [{'role': 'user', 'content': f'Warm-up {tag}. ' + _WARM_TEXT * repeat + 'Reply with ok.'}]}
+    def _send(messages, max_tokens=8):
+        body = {'model': served, 'max_tokens': max_tokens, 'temperature': 1.0, 'top_p': 0.95, 'top_k': 40,
+                'messages': messages}
         req = urllib.request.Request(f'http://127.0.0.1:{port}/v1/chat/completions', json.dumps(body).encode(),
                                      {'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=max(30.0, deadline - time.monotonic())) as resp:
+            resp.read()
+
+    for tag, repeat in zip('SABC', WARM_REPEATS):
+        if is_cancelled():
+            return ''
+        tail = 'Count from 1 to 120, one number per line.' if tag == 'C' else 'Reply with ok.'
+        prompt = f'Warm-up {tag}. ' + _WARM_TEXT * repeat + tail
         try:
-            with urllib.request.urlopen(req, timeout=max(30.0, deadline - time.monotonic())) as resp:
-                resp.read()
+            _send([{'role': 'user', 'content': prompt}], max_tokens=160 if tag == 'C' else 8)
+            if tag == 'B' and not is_cancelled():
+                # Follow-up cached-prefix extend (~600 new tokens on top of ~2,500 cached prefix) to precompile both
+                # cached-extend and hybrid-prefill bm=64 Triton kernels before serving starts.
+                _send([
+                    {'role': 'user', 'content': prompt},
+                    {'role': 'assistant', 'content': 'ok'},
+                    {'role': 'user', 'content': 'Follow-up cached extend. ' + _WARM_TEXT * 34 + 'Reply with ok.'},
+                ])
         except Exception as exc:   # noqa: BLE001 - a failed warm-up only leaves the first-use work to the first request
             return f'{type(exc).__name__}: {exc}'[:300]
     return ''

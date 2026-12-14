@@ -6,12 +6,16 @@
 #include <cuda_runtime_api.h>
 #include <cuda.h>
 #include <immintrin.h>
+#include <linux/mempolicy.h>
 #include <pthread.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <sched.h>
 #include "xtier_engine.h"
 #include "xtier_mailbox.h"
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
@@ -85,6 +89,7 @@ struct Slot {
     float *routing=nullptr,*out=nullptr,*reference=nullptr;
     int32_t *orig=nullptr; // expert pool: the routes as routed (ids holds -1 for the GPU-resident ones)
     char *device_storage=nullptr; // device-visible alias of storage for kernel-side staging
+    Slot *next_slot=nullptr; // cached next-layer slot with same (stream, m, k) for L3 pre-stash
     std::vector<uint16_t> cx; std::vector<int32_t> cids; std::vector<float> croute,cout; // compaction scratch
     Slot(Bridge*b,cudaStream_t st,int rows,int topk,bool sh,int hidden):owner(b),stream(st),m(rows),k(topk),H(hidden),shadow(sh) {
         auto align=[](size_t n){return (n+255)&~size_t(255);};
@@ -168,10 +173,93 @@ struct PoolLayer {
     std::vector<int> slot_of;         // expert -> slot, as decided
     std::vector<uint32_t> busy;       // slot -> seq of its in-flight copy (0 = none)
     std::vector<float> usage;         // decayed route counts
+    std::vector<uint8_t> doorkeeper;  // W-TinyLFU 1-bit doorkeeper (one-hit wonder filter)
+    std::vector<uint8_t> sketch;      // W-TinyLFU 3-bit aging frequency counter (0..7)
+    std::vector<long> slot_until;     // slot cooldown deadline (in policy rounds)
+    std::vector<int> seed_rank;       // expert -> rank in ranking profile (-1 if unset)
+    std::vector<int> seed_order;      // ranking profile order (best first)
+    double cpu_us_ema=250.0;          // EMA of CPU wall latency on this layer (us)
+    // Lock-free seqlock snapshot of top-K non-GPU-resident experts for interruptible L3 pre-stash
+    std::atomic<uint32_t> prestash_seq{0};
+    int32_t prestash_ids[16]{};
+    int prestash_n=0;
     const std::atomic<int32_t> *g2_table=nullptr;   // second GPU: experts it holds are not worth a slot here
 };
 class PoolManager {
 public:
+    struct StageRing {
+        static constexpr int SLABS=8;
+        void *raw=nullptr;
+        size_t total_bytes=0,slab_bytes=0;
+        cudaEvent_t ev[SLABS]{};
+        bool used[SLABS]{};
+        int cursor=0;
+        bool tried=false,ready=false;
+        static unsigned long gpu_local_node_mask(int device) {
+            char bus[64]{};
+            if(cudaDeviceGetPCIBusId(bus,sizeof(bus),device)!=cudaSuccess)return 0;
+            for(char *c=bus;*c;++c)*c=char(std::tolower(static_cast<unsigned char>(*c)));
+            int gpu_node=-1;
+            std::string p=std::string("/sys/bus/pci/devices/")+bus+"/numa_node";
+            if(std::FILE *f=std::fopen(p.c_str(),"r")){if(std::fscanf(f,"%d",&gpu_node)!=1)gpu_node=-1;std::fclose(f);}
+            if(gpu_node<0||gpu_node>=64)return 0;
+            unsigned long mask=0;
+            std::string dp="/sys/devices/system/node/node"+std::to_string(gpu_node)+"/distance";
+            if(std::FILE *f=std::fopen(dp.c_str(),"r")) {
+                int idx=0,dist=0;
+                while(idx<64&&std::fscanf(f,"%d",&dist)==1){if(dist>0&&dist<=12)mask|=(1ul<<idx);idx++;}
+                std::fclose(f);
+            }
+            if(!mask)mask=(1ul<<gpu_node);
+            if((mask&1ul)&&(mask&~1ul))mask&=~1ul;   // protect NUMA node 0 when other local-socket nodes exist
+            return mask;
+        }
+        static size_t up256(size_t n){return (n+255)&~size_t(255);}
+        static size_t layer_need(const PoolLayer &L) {
+            const size_t H=L.H,I=L.I;
+            return up256(2*I*(H/L.wdiv))+up256(H*(I/L.wdiv))+up256(2*I*(H/L.group))+up256(H*(I/L.group));
+        }
+        bool ensure(size_t max_need,int device) {
+            if(ready)return max_need<=slab_bytes;
+            if(tried)return false;
+            tried=true;
+            if(!max_need)return false;
+            const size_t page=size_t(sysconf(_SC_PAGESIZE));
+            slab_bytes=(max_need+page-1)/page*page;
+            constexpr size_t HUGE=size_t(2)<<20;
+            total_bytes=(slab_bytes*SLABS+HUGE-1)/HUGE*HUGE;
+            void *p=mmap(nullptr,total_bytes+HUGE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+            if(p==MAP_FAILED)return false;
+            uintptr_t addr=reinterpret_cast<uintptr_t>(p);
+            uintptr_t aligned=(addr+HUGE-1)&~(HUGE-1);
+            size_t lead=aligned-addr,tail=(addr+total_bytes+HUGE)-(aligned+total_bytes);
+            if(lead)munmap(p,lead);
+            if(tail)munmap(reinterpret_cast<void*>(aligned+total_bytes),tail);
+            raw=reinterpret_cast<void*>(aligned);
+            unsigned long mask=gpu_local_node_mask(device);
+            if(mask)syscall(SYS_mbind,raw,total_bytes,MPOL_INTERLEAVE,&mask,sizeof(mask)*8,0);
+            madvise(raw,total_bytes,MADV_HUGEPAGE);
+            std::memset(raw,0,total_bytes);
+            if(cudaHostRegister(raw,total_bytes,cudaHostRegisterDefault)!=cudaSuccess) {
+                munmap(raw,total_bytes);raw=nullptr;total_bytes=0;slab_bytes=0;
+                return false;
+            }
+            for(int i=0;i<SLABS;i++) {
+                if(cudaEventCreateWithFlags(&ev[i],cudaEventDisableTiming)!=cudaSuccess) {
+                    for(int j=0;j<i;j++)cudaEventDestroy(ev[j]);
+                    cudaHostUnregister(raw);munmap(raw,total_bytes);raw=nullptr;total_bytes=0;slab_bytes=0;
+                    return false;
+                }
+                used[i]=false;
+            }
+            ready=true;
+            std::fprintf(stderr,"[xtier] XTier cache coalesced DMA ring: %d slabs x %.2f MiB (%.1f MiB total, numa_mask=0x%lx)\n",
+                         SLABS,double(slab_bytes)/(1<<20),double(total_bytes)/(1<<20),mask);
+            return true;
+        }
+    };
+    StageRing stage;
+    int copy_device=0;
     std::mutex mu;
     std::condition_variable cv;
     std::vector<std::unique_ptr<PoolLayer>> layers;   // by layer index
@@ -179,6 +267,12 @@ public:
     CUdeviceptr dev_ring=0,dev_seqs=0;
     cudaStream_t copy=nullptr;
     int every=4,budget=16;float decay=0.7f,min_gain=1.5f;
+    // W-TinyLFU + hysteresis + cooldown + latency weighting + coalesced staging + L3 prestash (all model-agnostic)
+    bool tinylfu=true,coalesce_dma=true;
+    int cooldown_rounds=6,round_cap=16,prestash_k=0;
+    float ratio=1.25f,bias=0.9f;
+    double gpu_guard_us=170.0;
+    std::atomic<long> prestash_calls{0},prestash_aborts{0};
     bool running=false,quit=false;
     long windows=0,round_at=0,swaps=0,rounds=0;
     // Prompt warm-up (XTIER_CACHE_PROMPT, pool.py record_prompt): a prefill's route counts, scaled to warm_windows
@@ -208,13 +302,21 @@ public:
         check(cudaHostGetDevicePointer(&d,ring,0));dev_ring=reinterpret_cast<CUdeviceptr>(d);
         check(cudaHostGetDevicePointer(&d,seqs,0));dev_seqs=reinterpret_cast<CUdeviceptr>(d);
     }
-    // dispatcher thread, every pool layer call: count the routes as routed
-    void observe(int layer,const int32_t *orig,int n) {
+    // dispatcher thread, every pool layer call: count the routes as routed + update W-TinyLFU sketch and CPU latency EMA
+    void observe(int layer,const int32_t *orig,int n,const int *uniq,int n_uniq,double wall_us) {
         std::unique_lock<std::mutex> lock(mu,std::try_to_lock);
         if(!lock.owns_lock())return;   // the policy holds the counts for a moment: drop this call's counts
         if(layer<0||size_t(layer)>=layers.size()||!layers[layer])return;
-        auto &u=layers[layer]->usage;
+        auto *L=layers[layer].get();
+        auto &u=L->usage;
         for(int i=0;i<n;i++)if(orig[i]>=0&&orig[i]<int(u.size()))u[orig[i]]+=1.f;
+        for(int i=0;i<n_uniq;i++) {
+            int e=uniq[i];
+            if(e<0||e>=int(L->doorkeeper.size()))continue;
+            if(!L->doorkeeper[e])L->doorkeeper[e]=1;
+            else if(L->sketch[e]<7)L->sketch[e]++;
+        }
+        L->cpu_us_ema=0.95*L->cpu_us_ema+0.05*wall_us;
         route_avg=route_avg>0.?0.99*route_avg+0.01*n:double(n);
         if(layer==0&&running&&(++windows-round_at>=every||warm_left.load(std::memory_order_relaxed)>0)) {
             round_at=windows;lock.unlock();cv.notify_one();
@@ -232,7 +334,14 @@ public:
             double total=0.;for(int e=0;e<E;e++)total+=row[e];
             if(total<=0.)continue;
             const float scale=float(warm_windows*window/total);
-            for(int e=0;e<E;e++)L->usage[e]=L->usage[e]*warm_keep+row[e]*scale;
+            for(int e=0;e<E;e++) {
+                float add=row[e]*scale;
+                L->usage[e]=L->usage[e]*warm_keep+add;
+                if(add>=2.f) {
+                    L->doorkeeper[e]=1;
+                    L->sketch[e]=uint8_t(std::min(7,int(L->sketch[e])+2));
+                }
+            }
             any=true;
         }
         if(any){warm_left.store(warm_rounds,std::memory_order_relaxed);prompts++;}
@@ -249,6 +358,37 @@ public:
             const char *src=L.shard[node][j]+size_t(ram)*q[2]*q[4];
             check(cudaMemcpyAsync(dst,src,q[2]*q[4],cudaMemcpyHostToDevice,stream));
         }
+    }
+    // Coalesce 6*nodes NUMA shard copies into 4 bulk contiguous DMAs from a GPU-local pinned staging slab.
+    void upload_coalesced(PoolLayer &L,int ram,int slot,char *const *arena,cudaStream_t stream) {
+        if(!coalesce_dma||!stage.ready||StageRing::layer_need(L)>stage.slab_bytes) {
+            upload(L,ram,slot,arena,stream);
+            return;
+        }
+        const int idx=stage.cursor;
+        stage.cursor=(idx+1)%StageRing::SLABS;
+        if(stage.used[idx])check(cudaEventSynchronize(stage.ev[idx]));
+        const size_t H=L.H,I=L.I,IN=I/L.nodes,HN=H/L.nodes;
+        const size_t sz[4]={2*I*(H/L.wdiv),H*(I/L.wdiv),2*I*(H/L.group),H*(I/L.group)};
+        char *buf=static_cast<char*>(stage.raw)+size_t(idx)*stage.slab_bytes;
+        char *dst4[4]={
+            buf,
+            buf+StageRing::up256(sz[0]),
+            buf+StageRing::up256(sz[0])+StageRing::up256(sz[1]),
+            buf+StageRing::up256(sz[0])+StageRing::up256(sz[1])+StageRing::up256(sz[2]),
+        };
+        const size_t lay[6][4]={{0,0,IN,H/L.wdiv},{0,I,IN,H/L.wdiv},{2,0,IN,H/L.group},{2,I,IN,H/L.group},
+                                {1,0,HN,I/L.wdiv},{3,0,HN,I/L.group}};
+        for(int node=0;node<L.nodes;node++)for(int j=0;j<6;j++) {
+            const size_t *q=lay[j];
+            char *dst=dst4[q[0]]+(q[1]+node*q[2])*q[3];
+            const char *src=L.shard[node][j]+size_t(ram)*q[2]*q[3];
+            std::memcpy(dst,src,q[2]*q[3]);
+        }
+        for(int a=0;a<4;a++)
+            check(cudaMemcpyAsync(arena[a]+size_t(slot)*sz[a],dst4[a],sz[a],cudaMemcpyHostToDevice,stream));
+        check(cudaEventRecord(stage.ev[idx],stream));
+        stage.used[idx]=true;
     }
     struct Copy {PoolLayer *L;int in,slot,ram;uint32_t seq;};
     // RAM slots pinned for the copies in flight (cold experts): (seq, plan, RAM slot), released once landed
@@ -279,42 +419,147 @@ public:
             if(quit)return;
             std::this_thread::sleep_for(std::chrono::microseconds(200));
         }
+        if(coalesce_dma&&!stage.tried) {
+            size_t max_need=0;
+            for(auto &L:layers)if(L)max_need=std::max(max_need,StageRing::layer_need(*L));
+            stage.ensure(max_need,copy_device);
+        }
         for(auto &c:todo) {
-            upload(*c.L,c.ram,c.slot,c.L->arena,copy);
+            upload_coalesced(*c.L,c.ram,c.slot,c.L->arena,copy);
             driver(cuStreamWriteValue32(reinterpret_cast<CUstream>(copy),dev_seqs+32*4,c.seq,0));
         }
     }
+    void publish_prestash(PoolLayer &L,const std::vector<float> *u_ptr) {
+        if(prestash_k<=0)return;
+        const int cap=std::min(prestash_k,16);
+        std::pair<float,int> best[16];
+        int n=0;
+        auto push=[&](float sc,int e){
+            if(n<cap){best[n++]={sc,e};if(n==cap)std::sort(best,best+n,[](auto&a,auto&b){return a.first>b.first;});}
+            else if(sc>best[cap-1].first){best[cap-1]={sc,e};for(int j=cap-1;j>0&&best[j].first>best[j-1].first;--j)std::swap(best[j],best[j-1]);}
+        };
+        const float E_f=float(std::max(1,L.E));
+        for(int e=0;e<L.E;e++) {
+            if(L.slot_of[e]>=0||(L.g2_table&&L.g2_table[e].load(std::memory_order_relaxed)>=0))continue;
+            float sc=u_ptr?(*u_ptr)[e]:0.f;
+            if(!L.seed_rank.empty()&&L.seed_rank[e]>=0)sc+=0.05f*(1.f-float(L.seed_rank[e])/E_f);
+            if(sc>0.f)push(sc,e);
+        }
+        if(n<cap)std::sort(best,best+n,[](auto&a,auto&b){return a.first>b.first;});
+        uint32_t v=L.prestash_seq.load(std::memory_order_relaxed);
+        L.prestash_seq.store(v+1,std::memory_order_release);
+        for(int i=0;i<n;i++)L.prestash_ids[i]=best[i].second;
+        L.prestash_n=n;
+        L.prestash_seq.store(v+2,std::memory_order_release);
+    }
+    int get_prestash(int layer,int32_t *out,int cap) {
+        if(layer<0||size_t(layer)>=layers.size()||!layers[layer])return 0;
+        auto *L=layers[layer].get();
+        for(int tries=0;tries<4;tries++) {
+            uint32_t v0=L->prestash_seq.load(std::memory_order_acquire);
+            if(v0&1)continue;
+            int n=std::min(L->prestash_n,std::min(cap,16));
+            for(int i=0;i<n;i++)out[i]=L->prestash_ids[i];
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if(L->prestash_seq.load(std::memory_order_relaxed)==v0)return n;
+        }
+        return 0;
+    }
+    int layer_count() const{return int(layers.size());}
     void round() {
-        struct Swap {float gain;int layer,in,slot;};
+        struct Swap {float gain;int layer,in,slot;bool empty;};
         std::vector<Swap> swaps_round;
         std::vector<std::vector<float>> u;
-        {std::lock_guard<std::mutex> lock(mu);for(auto &L:layers)u.push_back(L?L->usage:std::vector<float>());}
+        std::vector<std::vector<uint8_t>> dk,sk;
+        std::vector<double> lat;
+        double sum_lat=0.0,max_lat=0.0;int n_lat=0;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            const bool do_age=tinylfu&&rounds>0&&(rounds%64==0);
+            for(auto &L:layers) {
+                if(!L){u.emplace_back();dk.emplace_back();sk.emplace_back();lat.push_back(0.0);continue;}
+                if(do_age) {
+                    for(auto &v:L->sketch)v>>=1;
+                    std::fill(L->doorkeeper.begin(),L->doorkeeper.end(),uint8_t(0));
+                }
+                u.push_back(L->usage);
+                dk.push_back(L->doorkeeper);
+                sk.push_back(L->sketch);
+                lat.push_back(L->cpu_us_ema);
+                sum_lat+=L->cpu_us_ema;max_lat=std::max(max_lat,L->cpu_us_ema);n_lat++;
+            }
+        }
+        const double avg_lat=n_lat>0?std::max(1.0,sum_lat/n_lat):250.0;
+        const bool warm=warm_left.load(std::memory_order_relaxed)>0;
+        if(warm)warm_left.fetch_sub(1,std::memory_order_relaxed);
         const uint32_t done=__atomic_load_n(landed(),__ATOMIC_ACQUIRE);
         release_pins(done);
         std::vector<std::pair<float,int>> cand,vict;
+        size_t n_empty=0;
         for(size_t l=0;l<layers.size();l++) {
             auto *L=layers[l].get();if(!L)continue;
             cand.clear();vict.clear();
-            for(int e=0;e<L->E;e++)if(L->slot_of[e]<0&&u[l][e]>=2.f&&!(L->g2_table&&L->g2_table[e].load(std::memory_order_relaxed)>=0))cand.emplace_back(u[l][e],e);
+            const bool slow_guard=tinylfu&&!warm&&gpu_guard_us>0.0&&max_lat>gpu_guard_us*1.25
+                                  &&lat[l]<gpu_guard_us&&lat[l]<0.7*max_lat;
+            const double lat_w=tinylfu?std::max(0.25,std::min(4.0,lat[l]/avg_lat)):1.0;
             const int A=L->active.load(std::memory_order_acquire);
+            bool has_empty=false;
             for(int s=0;s<A;s++) {
                 if(L->busy[s]&&int32_t(L->busy[s]-done)>0)continue;   // its copy has not landed yet
                 L->busy[s]=0;
-                vict.emplace_back(L->resident[s]<0?-1.f:u[l][L->resident[s]],s);
+                if(L->resident[s]<0){has_empty=true;vict.emplace_back(-1.f,s);continue;}
+                if(slow_guard)continue;
+                if(tinylfu&&!warm&&rounds<L->slot_until[s])continue;   // slot cooldown
+                vict.emplace_back(u[l][L->resident[s]],s);
             }
-            if(cand.empty()||vict.empty())continue;
+            if(vict.empty())continue;
+            const float E_f=float(std::max(1,L->E));
+            for(int e=0;e<L->E;e++) {
+                if(L->slot_of[e]>=0||(L->g2_table&&L->g2_table[e].load(std::memory_order_relaxed)>=0))continue;
+                float ue=u[l][e];
+                if(has_empty) {
+                    // Seed-prioritized elastic fill: populate freshly expanded slots with top profile experts + live hits.
+                    float seed_bonus=(!L->seed_rank.empty()&&L->seed_rank[e]>=0)?(0.5f+0.4f*(1.f-float(L->seed_rank[e])/E_f)):0.f;
+                    float eff=ue+seed_bonus;
+                    if(eff<0.5f)continue;
+                    cand.emplace_back(eff,e);
+                    continue;
+                }
+                if(ue<2.f)continue;
+                // W-TinyLFU Doorkeeper: reject one-hit wonders for non-empty evictions unless warm or strong burst.
+                if(tinylfu&&!warm&&sk[l][e]==0&&ue<6.f)continue;
+                cand.emplace_back(ue,e);
+            }
+            if(cand.empty())continue;
             size_t nc=std::min(cand.size(),vict.size());
             std::partial_sort(cand.begin(),cand.begin()+nc,cand.end(),[](auto&a,auto&b){return a.first>b.first;});
             std::partial_sort(vict.begin(),vict.begin()+nc,vict.end(),[](auto&a,auto&b){return a.first<b.first;});
             for(size_t i=0;i<nc;i++) {
-                if(cand[i].first<vict[i].first+min_gain)break;
-                swaps_round.push_back({cand[i].first-vict[i].first,int(l),cand[i].second,vict[i].second});
+                const float cu=cand[i].first,vu=vict[i].first;
+                const int ce=cand[i].second,vs=vict[i].second;
+                if(vu<0.f) {
+                    swaps_round.push_back({1e6f+cu,int(l),ce,vs,true});
+                    n_empty++;
+                    continue;
+                }
+                if(tinylfu&&!warm) {
+                    if(cu<2.f)break;
+                    if(sk[l][ce]==0&&cu<6.f)continue;
+                    if(cu<vu*ratio+bias)continue;
+                    const int ve=L->resident[vs];
+                    const bool shift_escape=(cu>=vu*1.8f+1.5f);
+                    if(ve>=0&&sk[l][ce]<sk[l][ve]&&!shift_escape)continue;
+                    swaps_round.push_back({float((cu-vu)*lat_w),int(l),ce,vs,false});
+                } else {
+                    if(cu<vu+min_gain)break;
+                    swaps_round.push_back({float((cu-vu)*lat_w),int(l),ce,vs,false});
+                }
             }
         }
         std::sort(swaps_round.begin(),swaps_round.end(),[](const Swap&a,const Swap&b){return a.gain>b.gain;});
-        const bool warm=warm_left.load(std::memory_order_relaxed)>0;
-        if(warm)warm_left.fetch_sub(1,std::memory_order_relaxed);
-        size_t limit=size_t(std::max(0,warm?warm_budget:budget*every));
+        const size_t full_cap=size_t(std::max(0,budget*every));
+        const size_t steady_cap=(tinylfu&&round_cap>0)?size_t(round_cap):full_cap;
+        size_t limit=warm?size_t(std::max(0,warm_budget)):std::max(steady_cap,std::min(n_empty,full_cap));
         // never more commands in flight than the ring holds
         uint32_t applied_now=__atomic_load_n(applied(),__ATOMIC_ACQUIRE);
         size_t room=POOL_RING/2>next_seq-applied_now?POOL_RING/2-(next_seq-applied_now):0;
@@ -327,21 +572,35 @@ public:
             const int ram=xtier_slot_pin(L->bridge->plan,s.in);
             if(ram<0)continue;
             const uint32_t seq=post(*L,s.in,s.slot);
+            if(tinylfu)L->slot_until[s.slot]=rounds+cooldown_rounds;
             todo.push_back({L,s.in,s.slot,ram,seq});
             pins.push_back({seq,L->bridge->plan,ram});
         }
         {std::lock_guard<std::mutex> lock(mu);for(auto &L:layers)if(L)for(auto &v:L->usage)v*=decay;}
-        swaps+=long(swaps_round.size());rounds++;
+        if(prestash_k>0) {
+            for(size_t l=0;l<layers.size();l++)if(layers[l])publish_prestash(*layers[l],&u[l]);
+        }
+        swaps+=long(todo.size());rounds++;
         copy_after_applied(todo);
     }
     void start() {
         if(running)return;
+        if(const char *v=std::getenv("XTIER_CACHE_TINYLFU"))tinylfu=std::string(v)!="0";
+        if(const char *v=std::getenv("XTIER_CACHE_COALESCE_DMA"))coalesce_dma=std::string(v)!="0";
+        if(const char *v=std::getenv("XTIER_CACHE_COOLDOWN"))cooldown_rounds=std::max(0,std::stoi(v));
+        if(const char *v=std::getenv("XTIER_CACHE_ROUND_CAP"))round_cap=std::max(0,std::stoi(v));
+        if(const char *v=std::getenv("XTIER_CACHE_RATIO"))ratio=std::max(1.f,std::stof(v));
+        if(const char *v=std::getenv("XTIER_CACHE_BIAS"))bias=std::max(0.f,std::stof(v));
+        if(const char *v=std::getenv("XTIER_CACHE_GPU_GUARD_US"))gpu_guard_us=std::max(0.0,std::stod(v));
+        if(const char *v=std::getenv("XTIER_PRESTASH_K"))prestash_k=std::max(0,std::min(16,std::stoi(v)));
+        if(prestash_k>0)for(auto &L:layers)if(L)publish_prestash(*L,nullptr);
         int lo=0,hi=0;check(cudaDeviceGetStreamPriorityRange(&lo,&hi));
         check(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,lo));   // lowest priority
         running=true;
         // The policy thread uploads with the CUDA runtime and driver: give it this caller's device
         // (one process per tensor-parallel rank, each on its own GPU; a new thread starts on device 0).
         int device=0;check(cudaGetDevice(&device));
+        copy_device=device;
         worker=std::thread([this,device]{
             if(cudaSetDevice(device)!=cudaSuccess){std::fprintf(stderr,"[xtier] XTier cache policy stopped: cannot select device %d\n",device);return;}
             for(;;) {
@@ -594,7 +853,7 @@ void CUDART_CB execute(void *p) noexcept {
             seen[n++]=e;if(s->ids[i]<0)hit++;
         }
         {std::lock_guard<std::mutex> lock(b->stats_mutex);auto &ps=b->pool_stats;ps[0]++;ps[1]+=n;ps[2]+=hit;}
-        if(b->pool_layer>=0)pool_manager().observe(b->pool_layer,s->orig,m*k);
+        if(b->pool_layer>=0)pool_manager().observe(b->pool_layer,s->orig,m*k,seen,n,wall);
         static const long every=[]{const char *v=std::getenv("XTIER_CACHE_LOG");return v?std::strtol(v,nullptr,0):0L;}();
         static double win_n=0,win_hit=0,win_wall=0,win_calls=0;static long windows=0;
         win_n+=n;win_hit+=hit;win_wall+=wall;win_calls++;
@@ -602,8 +861,11 @@ void CUDART_CB execute(void *p) noexcept {
             auto &pm=pool_manager();
             char slots[48]="";
             for(auto &L:pm.layers)if(L&&L->elastic){std::snprintf(slots,sizeof slots,", +%d of +%d slots",L->active.load()-L->base,L->S-L->base);break;}
-            std::fprintf(stderr,"[xtier] XTier cache: %ld windows, hit %.3f, %.1f distinct experts and %.0f us CPU per layer call; %ld swaps in %ld rounds so far, %ld prompts%s\n",
-                         every,win_hit/std::max(win_n,1.0),win_n/std::max(win_calls,1.0),win_wall/std::max(win_calls,1.0),pm.swaps,pm.rounds,pm.prompts,slots);
+            char ps_buf[64]="";
+            const long pc=pm.prestash_calls.load(std::memory_order_relaxed);
+            if(pc>0)std::snprintf(ps_buf,sizeof ps_buf,", prestash %ld (abort %.0f%%)",pc,100.0*pm.prestash_aborts.load(std::memory_order_relaxed)/std::max(pc,1L));
+            std::fprintf(stderr,"[xtier] XTier cache: %ld windows, hit %.3f, %.1f distinct experts and %.0f us CPU per layer call; %ld swaps in %ld rounds so far, %ld prompts%s%s\n",
+                         every,win_hit/std::max(win_n,1.0),win_n/std::max(win_calls,1.0),win_wall/std::max(win_calls,1.0),pm.swaps,pm.rounds,pm.prompts,slots,ps_buf);
             win_n=win_hit=win_wall=win_calls=0;
             // XTIER_TAIL_SKIP (the engine's counts, summed over the layers; their forwards all run on this thread)
             static double tail_last[3]{};
@@ -666,12 +928,14 @@ Dispatcher::Dispatcher() {
         auto active=std::chrono::steady_clock::now();
         bool trace_dirty=false;
         const timespec nap{0,idle_sleep_us*1000};
+        const int prestash_k=[]{const char *v=std::getenv("XTIER_PRESTASH_K");return v?std::max(0,std::min(16,std::stoi(v))):0;}();
         while(!quit.load(std::memory_order_relaxed)) {
             bool served=false;
             {
                 // Serializes registration/removal with every dereference: no
                 // stale slots during close, and no locks held by a CUDA callback.
                 std::lock_guard<std::mutex> lock(mutex);
+                Slot *last_served=nullptr;
                 for(auto *s:slots)if(__atomic_load_n(s->mailbox,__ATOMIC_ACQUIRE)==1) {
                     busy_since.store(std::chrono::steady_clock::now().time_since_epoch().count(),std::memory_order_relaxed);
                     execute(s);
@@ -680,6 +944,32 @@ Dispatcher::Dispatcher() {
                     // output stores and stats complete; GPU then copies output.
                     __atomic_store_n(s->mailbox,2,__ATOMIC_RELEASE);
                     served=true;
+                    last_served=s;
+                }
+                if(last_served&&prestash_k>0&&last_served->owner->pool_layer>=0&&!last_served->shadow) {
+                    Slot *ns=last_served->next_slot;
+                    auto &pm=pool_manager();
+                    if(!ns) {
+                        const int n_layers=pm.layer_count();
+                        if(n_layers>1) {
+                            const int target_layer=(last_served->owner->pool_layer+1)%n_layers;
+                            for(auto *cand:slots) {
+                                if(cand->owner->pool_layer==target_layer&&cand->stream==last_served->stream&&
+                                   cand->m==last_served->m&&cand->k==last_served->k&&!cand->shadow) {
+                                    ns=cand;last_served->next_slot=cand;break;
+                                }
+                            }
+                        }
+                    }
+                    if(ns&&__atomic_load_n(ns->mailbox,__ATOMIC_ACQUIRE)==0) {
+                        int32_t ids[16];
+                        int cnt=pm.get_prestash(ns->owner->pool_layer,ids,prestash_k);
+                        if(cnt>0) {
+                            int ab=xtier_prestash_l3(ns->owner->plan,ids,cnt,ns->mailbox,last_served->mailbox);
+                            pm.prestash_calls.fetch_add(1,std::memory_order_relaxed);
+                            if(ab>0)pm.prestash_aborts.fetch_add(1,std::memory_order_relaxed);
+                        }
+                    }
                 }
             }
             if(idle_ms>0) {
@@ -726,7 +1016,7 @@ Dispatcher::Dispatcher() {
 }
 Dispatcher::~Dispatcher(){quit.store(true);if(worker.joinable())worker.join();if(watchdog.joinable())watchdog.join();}
 void Dispatcher::add(Slot *s){std::lock_guard<std::mutex> lock(mutex);slots.push_back(s);}
-void Dispatcher::remove(Slot *s){std::lock_guard<std::mutex> lock(mutex);slots.erase(std::remove(slots.begin(),slots.end(),s),slots.end());}
+void Dispatcher::remove(Slot *s){std::lock_guard<std::mutex> lock(mutex);for(auto *x:slots)if(x->next_slot==s)x->next_slot=nullptr;slots.erase(std::remove(slots.begin(),slots.end(),s),slots.end());}
 std::shared_ptr<Dispatcher> get_dispatcher() {
     static std::mutex mutex;static std::weak_ptr<Dispatcher> existing;
     std::lock_guard<std::mutex> lock(mutex);auto p=existing.lock();
@@ -995,11 +1285,27 @@ int xtier_mailbox_pool_attach(void *bridge,int layer,int slots,int active,int ex
             for(int j=0;j<6;j++)L->shard[node][j]=static_cast<const char*>(ptr[j]);
         }
         L->resident.assign(resident,resident+slots);L->slot_of.assign(experts,-1);L->busy.assign(slots,0);
-        L->usage.assign(experts,0.f);
+        L->usage.assign(experts,0.f);L->doorkeeper.assign(experts,0);L->sketch.assign(experts,0);L->slot_until.assign(slots,0);
         for(int s=0;s<slots;s++)if(L->resident[s]>=0&&L->resident[s]<experts)L->slot_of[L->resident[s]]=s;
         auto &m=pool_manager();std::lock_guard<std::mutex> lock(m.mu);m.ensure_ring();
         if(m.layers.size()<=size_t(layer))m.layers.resize(layer+1);
         m.layers[layer]=std::move(L);b->pool_layer=layer;
+        return 0;
+    }catch(const std::exception&e){error=e.what();return -1;}
+}
+int xtier_mailbox_pool_seed(int layer,const int32_t *ranking,int count) {
+    try {
+        if(layer<0||!ranking||count<1)throw std::runtime_error("Invalid pool seed");
+        auto &m=pool_manager();std::lock_guard<std::mutex> lock(m.mu);
+        if(size_t(layer)>=m.layers.size()||!m.layers[layer])throw std::runtime_error("Pool seed: layer not attached");
+        auto &L=*m.layers[layer];
+        L.seed_rank.assign(L.E,-1);
+        L.seed_order.clear();L.seed_order.reserve(std::min(count,L.E));
+        for(int i=0;i<count;i++) {
+            int e=ranking[i];
+            if(e>=0&&e<L.E&&L.seed_rank[e]<0){L.seed_rank[e]=int(L.seed_order.size());L.seed_order.push_back(e);}
+        }
+        m.publish_prestash(L,nullptr);
         return 0;
     }catch(const std::exception&e){error=e.what();return -1;}
 }

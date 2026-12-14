@@ -153,7 +153,7 @@ class Governor:
         self._guard_frac = 1.0
         self.critical = _env('XTIER_CACHE_ELASTIC_CRITICAL_GIB', 1.0) * GIB
         self.margin = _env('XTIER_CACHE_ELASTIC_MARGIN', 1.25)
-        self.idle = int(_env('XTIER_CACHE_ELASTIC_IDLE', 32))
+        self.idle = int(_env('XTIER_CACHE_ELASTIC_IDLE', 16))
         self.idle_chunk = int(_env('XTIER_CACHE_ELASTIC_IDLE_CHUNK', 1024))
         self.chunking = False           # the last prefill forward of the target model filled its chunk: more follow
         self.every = max(1, int(_env('XTIER_CACHE_ELASTIC_CHECK', 16)))
@@ -167,10 +167,12 @@ class Governor:
         self.off = False
         self.seen = {}                  # draft? -> {(tokens, context) rounded down: the largest need seen there}
         self.extrapolate = _env('XTIER_CACHE_ELASTIC_EXTRAPOLATE', 2.0)
+        self.ctx_mib_per_k = _env('XTIER_CACHE_ELASTIC_CTX_MIB_PER_K', 12.0)
+        self.buffer_min = max(0.0, _env('XTIER_CACHE_ELASTIC_BUFFER_MIN_GIB', 0.8)) * GIB
         self.debug = os.environ.get('XTIER_CACHE_ELASTIC_DEBUG', '0') == '1'
         self.recent = []                # the needs of the last small allocating forwards
         hm0 = max(config.hybrid_prefill_max(), config.gpu_prefill_min())
-        self.small = int(_env('XTIER_CACHE_ELASTIC_SMALL', min(512, max(64, hm0 - 1)) if hm0 > 0 else 512))
+        self.small = int(_env('XTIER_CACHE_ELASTIC_SMALL', max(1024, hm0) if hm0 > 0 else 1024))
         self.released = self.added = 0
         self.last_log = 0.0
 
@@ -178,22 +180,42 @@ class Governor:
 
     def predict(self, tokens, draft, ctx):
         """Bytes a forward of `tokens` tokens at a context of `ctx` tokens needs on top of what is in use (None: no
-        need seen bounds it): the tightest bound from the needs seen, each scaled by how much larger this forward is
-        in tokens and in context, if at most `extrapolate` times."""
+        need seen bounds it): decoupled token-proportional activations/staging plus additive context workspace, so
+        high-context cached turns do not inherit a prior cold prefill's full activation peak and cold-start short
+        prompts do not dump all elastic slots."""
         if ctx is None or tokens < 1:
             return None
         best = None
         floor = 0
         hm = 0 if draft else max(config.hybrid_prefill_max(), config.gpu_prefill_min())
+        ctx_rate = getattr(self, 'ctx_mib_per_k', 12.0) * (GIB / 1024.0) / 1024.0
+        staging_floor = (0.25 * GIB if draft else (2.0 * GIB if (hm > 0 and tokens >= hm) else 0.35 * GIB))
         for (t, c), n in self.seen.get(draft, {}).items():
             if hm > 0 and (t < hm <= tokens or t < 2048 <= tokens):   # staging regime changes at hm and 2048
                 continue
             if t <= tokens and c <= ctx and n > floor:
                 floor = n
-            f = max(1.0, tokens / t) * max(1.0, ctx / c)
-            if f <= self.extrapolate and (best is None or n * f < best):
-                best = n * f
-        return None if best is None else max(best, floor) * self.margin
+            ctx_add = max(0.0, ctx - c) * ctx_rate
+            if t <= tokens:
+                ft = tokens / t
+                if ft <= self.extrapolate:
+                    cand = n * ft + ctx_add
+                    if best is None or cand < best:
+                        best = cand
+            else:
+                # Scale down from a larger token observation while keeping a safe staging floor + context delta.
+                cand = min(float(n), staging_floor + float(n) * (tokens / t)) + ctx_add
+                if best is None or cand < best:
+                    best = cand
+        if best is None:
+            # Cold-start conservative prior for small prompts (<= small) so initial short turns never dump all slots.
+            # Unseen large prefills (> small) still return None and release all extra slots conservatively.
+            if tokens <= self.small:
+                tok_slope = 0.25 * GIB if draft else 0.6 * GIB
+                best = staging_floor + (tokens / 1024.0) * tok_slope + ctx * ctx_rate
+            else:
+                return None
+        return max(best, floor) * self.margin
 
     @staticmethod
     def _grid(x):
@@ -332,11 +354,14 @@ class Governor:
                 return
 
     def buffer(self):
-        """Room kept free for the usual small prefill when slots are added: the 75th percentile of the recent needs
-        of the forwards up to `small` tokens."""
+        """Room kept free for the usual small prefill when slots are added: at least `buffer_min`, or the 75th
+        percentile of the recent needs of forwards up to `small` tokens (whichever is larger)."""
+        bmin = getattr(self, 'buffer_min', 0.8 * GIB)
+        if not self.recent:
+            return bmin
         if len(self.recent) < 4:
-            return 0
-        return sorted(self.recent)[int(0.75 * (len(self.recent) - 1))] * self.margin
+            return max(bmin, max(self.recent) * self.margin)
+        return max(bmin, sorted(self.recent)[int(0.75 * (len(self.recent) - 1))] * self.margin)
 
     def fit(self, room):
         """The most extra slots, from the current count up, whose memory fits in `room` bytes."""
