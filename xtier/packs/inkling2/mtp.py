@@ -69,13 +69,6 @@ def _build_acceptance_estimator(original, self, *args, **kwargs):
     return None
 
 
-def _observe_acceptance(original, self, *, features, accept, layout):
-    if layout is None:
-        from xtier.packs.speculative import dspark_truncate
-
-        layout = dspark_truncate.cutoff_layout(features.shape[0])
-    return original(self, features=features, accept=accept, layout=layout)
-
 
 def _mix_norm(original, self, targets, row, norm):
     # SGLang Triton _mix_rmsnorm indexes targets with int32 row * stride(0);
@@ -101,4 +94,3 @@ def install(registry, hook_type):
         registry.register(f'{MTP_HEAD}.step_bias', _markov_step_bias, hook_type.AROUND)
     if float(os.environ.get('XTIER_DSPARK_TRUNCATE', '0')) > 0:
         registry.register(f'{DSPARK_WORKER}._build_acceptance_estimator', _build_acceptance_estimator, hook_type.AROUND)
-        registry.register(f'{DSPARK_WORKER}._observe_acceptance', _observe_acceptance, hook_type.AROUND)

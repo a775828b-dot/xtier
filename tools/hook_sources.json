@@ -151,6 +151,7 @@
   "sglang.srt.speculative.dspark_components.dspark_planner.DSparkVerifyPlanner.set_forced_budget_frac": "22085a62d6b12fda",
   "sglang.srt.speculative.dspark_components.dspark_planner.HostConfidenceBudgetPlanner.compute_budget": "1f7d440e5c57adc1",
   "sglang.srt.speculative.dspark_components.dspark_verify.DsparkVerifyEpilogue.begin_static_step": "859d99a8623b7dc7",
+  "sglang.srt.speculative.dspark_components.dspark_verify.DsparkVerifyEpilogue.begin_step": "2b0b8c165b464df2",
   "sglang.srt.speculative.dspark_components.dspark_verify.TargetVerifyExecutor.run_compact": "de973957538d4095",
   "sglang.srt.speculative.dspark_components.dspark_verify.TargetVerifyExecutor.run_non_compact": "5c1a0b215f8b76d1",
   "sglang.srt.speculative.dspark_components.dspark_verify.accept_draft_tokens": "987f96872b913533",

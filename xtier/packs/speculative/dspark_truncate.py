@@ -1,15 +1,22 @@
-"""DSpark's static verify truncated at the draft's confidence (XTIER_DSPARK_TRUNCATE = survival threshold; 0 = off).
+"""DSpark's verify truncated at the draft's confidence (XTIER_DSPARK_TRUNCATE = survival threshold; 0 = off).
 
 SGLang's DSpark draft carries a confidence head (per drafted token, the probability that the target accepts it given
-its accepted prefix), which SGLang builds only for its ragged verify modes; here it is built for the static verify as
-well. A request keeps its leading drafts while their survival (the product of those probabilities) stays >= the
-threshold, at least one. The kept count k caps the request's verify at k + 1 rows the way SGLang's cap-accept mode
-does, in every accept the static verify can run: the static epilogue's in-graph greedy accept reads its verify lengths,
-the sampling accept region and the eager accept take the caps as their cutoff. A dropped draft is thus rejected
-whatever the target computes for it, the step's tokens are those of a k-token block (lossless), and the dropped rows
-skip their routed experts through XTier's decode-path token flags (attention being causal, they feed neither the kept
-rows nor the accept): on a hybrid MoE mostly CPU work. XTIER_DSPARK_CONFIDENCE=1 builds the head without truncating
-(SGLang's STS data collection, SGLANG_DSPARK_STS_COLLECT_PATH, records it).
+its accepted prefix), which SGLang builds only for its ragged verify modes; here it is built for static verify as well.
+Truncation and decode-path token skipping activate on:
+  1. static verify (every step; layout is None);
+  2. compact ragged verify single-request full-block steps (bs == 1 and layout.is_full_block(stride)), where SGLang's
+     own compact planner skips budgeting because floor_tier == full_tier == stride, even though skipping dropped draft
+     rows via XTier's decode-path active_flags saves routed CPU/GPU MoE work inside the same CUDA graph; and
+  3. compact ragged verify padded rows (rows [qo_indptr[-1] .. graph_num_tokens - 1] for any bs when total_verify_tokens
+     < graph_num_tokens), which are unused padding discarded by scatter and can skip routed MoE losslessly.
+
+A request keeps its leading drafts while their survival (the product of those probabilities) stays >= the threshold,
+at least one. The kept count k caps the request's verify at k + 1 rows in every accept path (both static and compact
+in-graph DsparkVerifyEpilogue, sampling accept, and eager accept) and grades only those k drafts in _observe_acceptance
+so the online acceptance estimator stays unbiased. A dropped draft is thus rejected whatever the target computes for
+it (100% lossless), and its verify rows skip their routed experts through XTier's decode-path token flags (attention
+being causal, they feed neither the kept rows nor the accept): on a hybrid MoE mostly CPU work.
+XTIER_DSPARK_CONFIDENCE=1 builds the head without truncating.
 """
 
 import logging
@@ -28,11 +35,11 @@ EPILOGUE = f'{DSPARK}.dspark_verify.DsparkVerifyEpilogue'
 EXECUTOR = f'{DSPARK}.dspark_verify.TargetVerifyExecutor'
 ACCEPT = f'{DSPARK}.dspark_verify.accept_draft_tokens'
 MAX_BS = 64
-_state = {}   # caps: int32 [MAX_BS] verify rows per request (stride when not truncated), flags, stride; keep: this step
+_state = {}   # caps: int32 [MAX_BS], flags, arange, stride; keep/trunc: current step
 
 
 class _Cutoff:
-    """What accept_draft_tokens reads of a ragged layout: the verify lengths."""
+    """What accept_draft_tokens and _observe_acceptance read of a ragged layout: the verify lengths."""
 
     def __init__(self, verify_lens):
         self.verify_lens = verify_lens
@@ -56,29 +63,47 @@ def _alloc_memory_pool(result, self, *args, **kwargs):
     from xtier.backend.method import active_flags
 
     stride = int(self.verify_num_draft_tokens)
-    _state.update(flags=active_flags(self.device), stride=stride,
+    flags = active_flags(self.device)
+    _state.update(flags=flags, stride=stride, trunc=False, logged=False,
+                  arange=torch.arange(flags.numel(), dtype=torch.int32, device=self.device),
                   caps=torch.full((MAX_BS,), stride, dtype=torch.int32, device=self.device))
     return result
 
 
 def _schedule_layout(original, self, *args, **kwargs):
-    """The step's caps, from the confidence the worker hands its planner (static verify: no layout)."""
+    """Compute per-request survival caps on static verify or bs==1 compact full-block steps."""
     layout = original(self, *args, **kwargs)
     _state.pop('keep', None)
     if 'caps' not in _state:
         return layout
     if _state.pop('dirty', False):   # the accepts after the previous verify have read its caps
         _state['caps'].fill_(_state['stride'])
+        _state['trunc'] = False
     confidence = kwargs.get('confidence')
-    if layout is not None or confidence is None or self.mode_value != 'static':
+    if confidence is None:
         return layout
+    stride = _state['stride']
     bs, gamma = confidence.shape
-    if bs > MAX_BS or gamma + 1 != _state['stride'] or bs * (gamma + 1) > _state['flags'].numel():
+    if bs > MAX_BS or gamma + 1 != stride or bs * stride > _state['flags'].numel():
+        return layout
+    # Static verify (layout is None) OR compact single-request full-block (where SGLang skips budgeting and
+    # compact row indexing for request 0 is identical to strided [0..keep]).
+    eligible_static = layout is None and self.mode_value == 'static'
+    eligible_compact_b1 = (
+        self.mode_value == 'compact'
+        and bs == 1
+        and layout is not None
+        and layout.is_full_block(stride)
+    )
+    if not (eligible_static or eligible_compact_b1):
         return layout
     survival = torch.cumprod(confidence.float(), dim=1)
     keep = (survival >= THRESHOLD).sum(dim=1).clamp_(min=1)
     _state['caps'][:bs].copy_(keep + 1)
-    _state.update(keep=keep, dirty=True)
+    _state.update(keep=keep, dirty=True, trunc=True)
+    if not _state.get('logged'):
+        _state['logged'] = True
+        logger.info('xtier: DSpark confidence truncation active (mode=%s, threshold=%s)', self.mode_value, THRESHOLD)
     return layout
 
 
@@ -89,39 +114,78 @@ def _begin_static_step(result, self, bs, *args, **kwargs):
     return result
 
 
+def _begin_step(result, self, verify_lens, *args, **kwargs):
+    if 'keep' in _state and verify_lens is not None:
+        bs = int(verify_lens.shape[0])
+        self.verify_lens_buf[:bs].copy_(_state['caps'][:bs])
+    return result
+
+
 def cutoff_layout(batch_size: int):
-    """Ragged cutoff layout for the current static-verify step, or None when untruncated."""
+    """Ragged cutoff layout for the current truncated verify step, or None when untruncated."""
+    if not _state.get('trunc'):
+        return None
     caps = _state.get('caps')
     return None if caps is None else _Cutoff(caps[:batch_size])
 
 
 def _accept(original, *args, **kwargs):
-    if kwargs.get('cutoff_layout') is None:
-        kwargs['cutoff_layout'] = cutoff_layout(kwargs['candidates'].shape[0])
+    if _state.get('trunc'):
+        bs = kwargs['candidates'].shape[0]
+        kwargs['cutoff_layout'] = cutoff_layout(bs)
     return original(*args, **kwargs)
 
 
-def _run_non_compact(original, self, *args, **kwargs):
+def _observe_acceptance(original, self, *args, **kwargs):
+    if _state.get('trunc'):
+        features = kwargs.get('features')
+        if features is not None:
+            kwargs['layout'] = cutoff_layout(features.shape[0])
+    return original(self, *args, **kwargs)
+
+
+def _run_with_flags(original, self, *args, **kwargs):
     keep = _state.get('keep')
-    if keep is None:
-        return original(self, *args, **kwargs)
-    stride, flags = _state['stride'], _state['flags']
-    rows = keep.numel() * stride
-    flags[:rows].copy_((torch.arange(stride, device=keep.device) <= keep[:, None]).view(-1))
-    try:
-        return original(self, *args, **kwargs)
-    finally:
-        flags[:rows].fill_(1)   # after the verify on its stream; the caps stay for the accepts that follow it
-        _state.pop('keep', None)
+    if keep is not None:
+        stride, flags, arange = _state['stride'], _state['flags'], _state['arange']
+        rows = keep.numel() * stride
+        flags[:rows].copy_((arange[:stride] <= keep[:, None]).view(-1))
+        try:
+            return original(self, *args, **kwargs)
+        finally:
+            flags[:rows].fill_(1)   # after the verify on its stream; the caps stay for the accepts that follow it
+            _state.pop('keep', None)
+    # Compact ragged verify with padded dummy rows [qo_indptr[-1] .. graph_num_tokens - 1]: skip routed MoE on padding.
+    layout = kwargs.get('layout')
+    if layout is not None and 'flags' in _state:
+        tier = int(layout.graph_num_tokens)
+        known = layout.total_verify_tokens
+        flags = _state['flags']
+        if 0 < tier <= flags.numel() and (known is None or known < tier):
+            n_valid = layout.qo_indptr_device[-1]
+            flags[:tier].copy_(_state['arange'][:tier] < n_valid)
+            try:
+                return original(self, *args, **kwargs)
+            finally:
+                flags[:tier].fill_(1)
+    return original(self, *args, **kwargs)
 
 
 def install(registry, hook_type):
-    if THRESHOLD <= 0 and not COLLECT:
+    compact = os.environ.get('SGLANG_RAGGED_VERIFY_MODE', '').lower() == 'compact'
+    if THRESHOLD <= 0 and not COLLECT and not compact:
         return
-    registry.register(HEAD, _confidence_head, hook_type.AROUND)
+    if THRESHOLD > 0 or COLLECT:
+        registry.register(HEAD, _confidence_head, hook_type.AROUND)
     if THRESHOLD > 0:
         registry.register(f'{WORKER}.alloc_memory_pool', _alloc_memory_pool, hook_type.AFTER)
+        registry.register(f'{WORKER}._observe_acceptance', _observe_acceptance, hook_type.AROUND)
         registry.register(f'{PLANNER}.schedule_layout', _schedule_layout, hook_type.AROUND)
         registry.register(f'{EPILOGUE}.begin_static_step', _begin_static_step, hook_type.AFTER)
+        registry.register(f'{EPILOGUE}.begin_step', _begin_step, hook_type.AFTER)
         registry.register(ACCEPT, _accept, hook_type.AROUND)
-        registry.register(f'{EXECUTOR}.run_non_compact', _run_non_compact, hook_type.AROUND)
+        registry.register(f'{EXECUTOR}.run_non_compact', _run_with_flags, hook_type.AROUND)
+        registry.register(f'{EXECUTOR}.run_compact', _run_with_flags, hook_type.AROUND)
+    elif compact:
+        registry.register(f'{WORKER}.alloc_memory_pool', _alloc_memory_pool, hook_type.AFTER)
+        registry.register(f'{EXECUTOR}.run_compact', _run_with_flags, hook_type.AROUND)

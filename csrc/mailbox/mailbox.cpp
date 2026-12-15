@@ -268,10 +268,14 @@ public:
     cudaStream_t copy=nullptr;
     int every=4,budget=16;float decay=0.7f,min_gain=1.5f;
     // W-TinyLFU + hysteresis + cooldown + latency weighting + coalesced staging + L3 prestash (all model-agnostic)
-    bool tinylfu=true,coalesce_dma=true;
+    bool tinylfu=true;
+    int coalesce_mode=-1;   // -1=auto (<4 MiB experts coalesce; >=4 MiB direct GPU DMA), 0=off, 1=force on
     int cooldown_rounds=6,round_cap=16,prestash_k=0;
     float ratio=1.25f,bias=0.9f;
     double gpu_guard_us=170.0;
+    double hit_fast=-1.0,hit_slow=-1.0,obs_hit=0.0,obs_n=0.0;
+    int burst_left=0,burst_cooldown=0;
+    long bursts=0;
     std::atomic<long> prestash_calls{0},prestash_aborts{0};
     bool running=false,quit=false;
     long windows=0,round_at=0,swaps=0,rounds=0;
@@ -303,7 +307,7 @@ public:
         check(cudaHostGetDevicePointer(&d,seqs,0));dev_seqs=reinterpret_cast<CUdeviceptr>(d);
     }
     // dispatcher thread, every pool layer call: count the routes as routed + update W-TinyLFU sketch and CPU latency EMA
-    void observe(int layer,const int32_t *orig,int n,const int *uniq,int n_uniq,double wall_us) {
+    void observe(int layer,const int32_t *orig,int n,const int *uniq,int n_uniq,int hit,double wall_us) {
         std::unique_lock<std::mutex> lock(mu,std::try_to_lock);
         if(!lock.owns_lock())return;   // the policy holds the counts for a moment: drop this call's counts
         if(layer<0||size_t(layer)>=layers.size()||!layers[layer])return;
@@ -316,9 +320,16 @@ public:
             if(!L->doorkeeper[e])L->doorkeeper[e]=1;
             else if(L->sketch[e]<7)L->sketch[e]++;
         }
+        obs_hit+=double(hit);obs_n+=double(n_uniq);
         L->cpu_us_ema=0.95*L->cpu_us_ema+0.05*wall_us;
         route_avg=route_avg>0.?0.99*route_avg+0.01*n:double(n);
         if(layer==0&&running&&(++windows-round_at>=every||warm_left.load(std::memory_order_relaxed)>0)) {
+            if(obs_n>0.0) {
+                const double wh=obs_hit/obs_n;
+                hit_fast=(hit_fast<0.0)?wh:(0.85*hit_fast+0.15*wh);
+                hit_slow=(hit_slow<0.0)?wh:(0.985*hit_slow+0.015*wh);
+                obs_hit=0.0;obs_n=0.0;
+            }
             round_at=windows;lock.unlock();cv.notify_one();
         }
     }
@@ -360,8 +371,12 @@ public:
         }
     }
     // Coalesce 6*nodes NUMA shard copies into 4 bulk contiguous DMAs from a GPU-local pinned staging slab.
+    bool should_coalesce(size_t bytes) const {
+        return coalesce_mode>0||(coalesce_mode<0&&bytes<(size_t(4)<<20));
+    }
     void upload_coalesced(PoolLayer &L,int ram,int slot,char *const *arena,cudaStream_t stream) {
-        if(!coalesce_dma||!stage.ready||StageRing::layer_need(L)>stage.slab_bytes) {
+        const size_t need=StageRing::layer_need(L);
+        if(!should_coalesce(need)||!stage.ready||need>stage.slab_bytes) {
             upload(L,ram,slot,arena,stream);
             return;
         }
@@ -419,10 +434,11 @@ public:
             if(quit)return;
             std::this_thread::sleep_for(std::chrono::microseconds(200));
         }
-        if(coalesce_dma&&!stage.tried) {
+        if(coalesce_mode!=0&&!stage.tried) {
             size_t max_need=0;
             for(auto &L:layers)if(L)max_need=std::max(max_need,StageRing::layer_need(*L));
-            stage.ensure(max_need,copy_device);
+            if(should_coalesce(max_need))stage.ensure(max_need,copy_device);
+            else stage.tried=true;
         }
         for(auto &c:todo) {
             upload_coalesced(*c.L,c.ram,c.slot,c.L->arena,copy);
@@ -473,9 +489,21 @@ public:
         std::vector<std::vector<uint8_t>> dk,sk;
         std::vector<double> lat;
         double sum_lat=0.0,max_lat=0.0;int n_lat=0;
+        const bool warm=warm_left.load(std::memory_order_relaxed)>0;
+        if(warm)warm_left.fetch_sub(1,std::memory_order_relaxed);
+        double hf=-1.0,hs=-1.0;
+        bool burst=false;
         {
             std::lock_guard<std::mutex> lock(mu);
-            const bool do_age=tinylfu&&rounds>0&&(rounds%64==0);
+            hf=hit_fast;hs=hit_slow;
+            const bool shift_now=tinylfu&&!warm&&burst_left==0&&burst_cooldown==0&&rounds>=12&&hf>=0.0
+                                 &&((hs-hf>=0.055)||hf<0.58);
+            if(shift_now){burst_left=12;burst_cooldown=20;bursts++;}
+            if(burst_left>0&&hf>=0.68&&(hs-hf)<=0.015)burst_left=0;
+            burst=burst_left>0;
+            if(burst)burst_left--;
+            else if(burst_cooldown>0)burst_cooldown--;
+            const bool do_age=tinylfu&&((rounds>0&&(rounds%64==0))||shift_now);
             for(auto &L:layers) {
                 if(!L){u.emplace_back();dk.emplace_back();sk.emplace_back();lat.push_back(0.0);continue;}
                 if(do_age) {
@@ -490,8 +518,6 @@ public:
             }
         }
         const double avg_lat=n_lat>0?std::max(1.0,sum_lat/n_lat):250.0;
-        const bool warm=warm_left.load(std::memory_order_relaxed)>0;
-        if(warm)warm_left.fetch_sub(1,std::memory_order_relaxed);
         const uint32_t done=__atomic_load_n(landed(),__ATOMIC_ACQUIRE);
         release_pins(done);
         std::vector<std::pair<float,int>> cand,vict;
@@ -499,7 +525,7 @@ public:
         for(size_t l=0;l<layers.size();l++) {
             auto *L=layers[l].get();if(!L)continue;
             cand.clear();vict.clear();
-            const bool slow_guard=tinylfu&&!warm&&gpu_guard_us>0.0&&max_lat>gpu_guard_us*1.25
+            const bool slow_guard=tinylfu&&!warm&&!burst&&gpu_guard_us>0.0&&max_lat>gpu_guard_us*1.25
                                   &&lat[l]<gpu_guard_us&&lat[l]<0.7*max_lat;
             const double lat_w=tinylfu?std::max(0.25,std::min(4.0,lat[l]/avg_lat)):1.0;
             const int A=L->active.load(std::memory_order_acquire);
@@ -509,7 +535,7 @@ public:
                 L->busy[s]=0;
                 if(L->resident[s]<0){has_empty=true;vict.emplace_back(-1.f,s);continue;}
                 if(slow_guard)continue;
-                if(tinylfu&&!warm&&rounds<L->slot_until[s])continue;   // slot cooldown
+                if(tinylfu&&!warm&&!burst&&rounds<L->slot_until[s])continue;   // slot cooldown
                 vict.emplace_back(u[l][L->resident[s]],s);
             }
             if(vict.empty())continue;
@@ -525,9 +551,9 @@ public:
                     cand.emplace_back(eff,e);
                     continue;
                 }
-                if(ue<2.f)continue;
-                // W-TinyLFU Doorkeeper: reject one-hit wonders for non-empty evictions unless warm or strong burst.
-                if(tinylfu&&!warm&&sk[l][e]==0&&ue<6.f)continue;
+                if(ue<(burst?1.5f:2.f))continue;
+                // W-TinyLFU Doorkeeper: reject one-hit wonders for non-empty evictions unless warm or domain-shift burst.
+                if(tinylfu&&!warm&&!burst&&sk[l][e]==0&&ue<6.f)continue;
                 cand.emplace_back(ue,e);
             }
             if(cand.empty())continue;
@@ -542,13 +568,16 @@ public:
                     n_empty++;
                     continue;
                 }
-                if(tinylfu&&!warm) {
+                if(tinylfu&&!warm&&!burst) {
                     if(cu<2.f)break;
                     if(sk[l][ce]==0&&cu<6.f)continue;
                     if(cu<vu*ratio+bias)continue;
                     const int ve=L->resident[vs];
                     const bool shift_escape=(cu>=vu*1.8f+1.5f);
                     if(ve>=0&&sk[l][ce]<sk[l][ve]&&!shift_escape)continue;
+                    swaps_round.push_back({float((cu-vu)*lat_w),int(l),ce,vs,false});
+                } else if(tinylfu&&burst) {
+                    if(cu<vu*1.15f+0.5f)continue;
                     swaps_round.push_back({float((cu-vu)*lat_w),int(l),ce,vs,false});
                 } else {
                     if(cu<vu+min_gain)break;
@@ -559,7 +588,8 @@ public:
         std::sort(swaps_round.begin(),swaps_round.end(),[](const Swap&a,const Swap&b){return a.gain>b.gain;});
         const size_t full_cap=size_t(std::max(0,budget*every));
         const size_t steady_cap=(tinylfu&&round_cap>0)?size_t(round_cap):full_cap;
-        size_t limit=warm?size_t(std::max(0,warm_budget)):std::max(steady_cap,std::min(n_empty,full_cap));
+        const size_t active_cap=burst?std::max(steady_cap,std::min(size_t(48),full_cap)):steady_cap;
+        size_t limit=warm?size_t(std::max(0,warm_budget)):std::max(active_cap,std::min(n_empty,full_cap));
         // never more commands in flight than the ring holds
         uint32_t applied_now=__atomic_load_n(applied(),__ATOMIC_ACQUIRE);
         size_t room=POOL_RING/2>next_seq-applied_now?POOL_RING/2-(next_seq-applied_now):0;
@@ -572,7 +602,7 @@ public:
             const int ram=xtier_slot_pin(L->bridge->plan,s.in);
             if(ram<0)continue;
             const uint32_t seq=post(*L,s.in,s.slot);
-            if(tinylfu)L->slot_until[s.slot]=rounds+cooldown_rounds;
+            if(tinylfu)L->slot_until[s.slot]=rounds+(burst?1:cooldown_rounds);
             todo.push_back({L,s.in,s.slot,ram,seq});
             pins.push_back({seq,L->bridge->plan,ram});
         }
@@ -586,7 +616,7 @@ public:
     void start() {
         if(running)return;
         if(const char *v=std::getenv("XTIER_CACHE_TINYLFU"))tinylfu=std::string(v)!="0";
-        if(const char *v=std::getenv("XTIER_CACHE_COALESCE_DMA"))coalesce_dma=std::string(v)!="0";
+        if(const char *v=std::getenv("XTIER_CACHE_COALESCE_DMA"))coalesce_mode=(std::string(v)=="0")?0:1;
         if(const char *v=std::getenv("XTIER_CACHE_COOLDOWN"))cooldown_rounds=std::max(0,std::stoi(v));
         if(const char *v=std::getenv("XTIER_CACHE_ROUND_CAP"))round_cap=std::max(0,std::stoi(v));
         if(const char *v=std::getenv("XTIER_CACHE_RATIO"))ratio=std::max(1.f,std::stof(v));
@@ -853,7 +883,7 @@ void CUDART_CB execute(void *p) noexcept {
             seen[n++]=e;if(s->ids[i]<0)hit++;
         }
         {std::lock_guard<std::mutex> lock(b->stats_mutex);auto &ps=b->pool_stats;ps[0]++;ps[1]+=n;ps[2]+=hit;}
-        if(b->pool_layer>=0)pool_manager().observe(b->pool_layer,s->orig,m*k,seen,n,wall);
+        if(b->pool_layer>=0)pool_manager().observe(b->pool_layer,s->orig,m*k,seen,n,hit,wall);
         static const long every=[]{const char *v=std::getenv("XTIER_CACHE_LOG");return v?std::strtol(v,nullptr,0):0L;}();
         static double win_n=0,win_hit=0,win_wall=0,win_calls=0;static long windows=0;
         win_n+=n;win_hit+=hit;win_wall+=wall;win_calls++;
@@ -946,7 +976,7 @@ Dispatcher::Dispatcher() {
                     served=true;
                     last_served=s;
                 }
-                if(last_served&&prestash_k>0&&last_served->owner->pool_layer>=0&&!last_served->shadow) {
+                if(last_served&&prestash_k>0&&last_served->m>=18&&last_served->owner->pool_layer>=0&&!last_served->shadow) {
                     Slot *ns=last_served->next_slot;
                     auto &pm=pool_manager();
                     if(!ns) {

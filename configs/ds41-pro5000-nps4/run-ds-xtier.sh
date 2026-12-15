@@ -22,6 +22,7 @@ export XTIER_ENGRAM_ROWS=${XTIER_ENGRAM_ROWS:-nvme} XTIER_ENGRAM_MODEL=$M XTIER_
 # expert cache: 50 slots on every layer (production 22528-token chunks), production profile and adaptation
 export XTIER_CACHE_SLOTS=${XTIER_CACHE_SLOTS:-50} XTIER_CACHE_EVERY=${XTIER_CACHE_EVERY:-2} XTIER_CACHE_SWAPS=${XTIER_CACHE_SWAPS:-32}
 export XTIER_CACHE_LOG=${XTIER_CACHE_LOG:-500} XTIER_CACHE_PROFILE=${XTIER_CACHE_PROFILE-$P/deploy/lkqstrata-ds41-seed.json}
+export XTIER_CACHE_PROMPT=${XTIER_CACHE_PROMPT:-1} XTIER_PRESTASH_K=${XTIER_PRESTASH_K:-8}
 # prefill as in production: FP4 tensor cores, 6 prefetched chunks, 8-expert chunks with route accumulation, TF32
 # Down and the production tiles. Production's lkqmoe runtime {"hybrid_prefill_max": 6144, "cpu_prefill_below": 1024}
 # means: below 1024 tokens on the CPU, up to 6144 the experts split between the GPU and the CPU (here
@@ -46,6 +47,14 @@ if [ "${DSPARK:-0}" = 1 ]; then
   # covers 4 requests and the console starts with compact: four at a time make 254 against 212 tok/s
   # (docs/reports/2026-11-12-ds-four-requests.md). Static stays the default here: the table is this machine's
   export SGLANG_RAGGED_VERIFY_MODE=${SGLANG_RAGGED_VERIFY_MODE:-static} XTIER_DRAFT=${XTIER_DRAFT:-1}
+  export XTIER_DSPARK_TRUNCATE=${XTIER_DSPARK_TRUNCATE:-0.25}
+  export SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE=${SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE:-1}
+  export SGLANG_OPT_DSV41_DSPARK_MID_FOLD=${SGLANG_OPT_DSV41_DSPARK_MID_FOLD:-1}
+  export SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS=${SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS:-1}
+  export SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW=${SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW:-1}
+  export SGLANG_OPT_FREEZE_ENV_READS=${SGLANG_OPT_FREEZE_ENV_READS:-1}
+  export SGLANG_OPT_SMALL_FIELD_COPY_VECTORIZED=${SGLANG_OPT_SMALL_FIELD_COPY_VECTORIZED:-1}
+  export SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING=${SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING:-1}
   SPEC=(--speculative-draft-model-path $P/draft --speculative-algorithm DSPARK --speculative-dspark-block-size 5
         --speculative-num-draft-tokens 6 --speculative-dspark-sps-table-path "${SPS_TABLE:-$(cd "$(dirname "$0")" && pwd)/sps-table.json}")
   # compact packs the tokens it verifies and pads them to the width of a captured graph (6 rows a request). SGLang's

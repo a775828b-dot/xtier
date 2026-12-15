@@ -50,8 +50,8 @@ MODEL = {
     # README agent speed (production's agent_bench, two rounds, 2026-11-24: these defaults, compact verification,
     # context Recall on, expert calls of up to 24 tokens): decode of the long responses (>= 300 tokens),
     # cold prefill of the 64K / 500K sessions (mean of the rounds; both 500K rounds exceed 9,000 tok/s)
-    'bench': {'kind': 'agent', 'dec': '165.5', 'pre': '7630 / 9199 (64K单块 9573)',
-              'title': 'DeepSeek V4.1 Flash 1214 单会话 1M 实测（v0.2.0 / SGLang 22cc4c02cb）：agent_bench 两轮 149 请求 decode 165.5 tok/s（首轮 169.7，29.0 ms/步），384K/500K 冷 prefill 9,245 / 9,199（context_speed 520K 9,907、950K 单会话 69.8 GiB 零 OOM；64K 单块档 9,573 tok/s）'},
+    'bench': {'kind': 'agent', 'dec': '182.3', 'pre': '7966 / 9204 (64K单块 9573)',
+              'title': 'DeepSeek V4.1 Flash 1214 单会话 1M 实测（v0.2.1 / SGLang 22cc4c02cb）：5 域单发 131.3 tok/s（24.2 ms/步，散文 21.9 ms / JSON 206.1 tok/s），agent_bench 101 请求 decode 182.3 tok/s（25.5 ms/步，384K/500K 243.5 / 222.8 tok/s），950K 单会话 109.9 tok/s（27.7 ms/步，+49.5%）'},
     'options': _common() + [
         # compact since 2026-11-12, with 4 running requests: a step's time goes by the rows verified in all (a tier of
         # 6 rows each), so with several requests it pays to verify fewer tokens a request
@@ -138,14 +138,28 @@ def build(o, port):
         env.update(XTIER_FP8_CONFIGS='0', FP8_GEMM='auto', XTIER_MXFP8_B12X_ROWS='', XTIER_ENGRAM_PREFETCH='0',
                    XTIER_DRAFT_LMHEAD_FP8='0', XTIER_ENGRAM_LOOKAHEAD='0', XTIER_DS_MARKOV_PAD2='0', XTIER_RECALL='0',
                    XTIER_DS_MHC_BF16X3='0', XTIER_DS_MHC_INPLACE='0', XTIER_DS_SM120_INDEXER='0', XTIER_DS_MXFP8_AUTOTUNE='0', XTIER_DS_SKIP_INTERMEDIATE_SWA_REPLAY='0',
-                   XTIER_DS_WO_A_PREFILL='0', XTIER_GPU_PREFILL_MIN='1024', XTIER_HYBRID_PREFILL_MAX='1024')
+                   XTIER_DS_WO_A_PREFILL='0', XTIER_GPU_PREFILL_MIN='1024', XTIER_HYBRID_PREFILL_MAX='1024',
+                   XTIER_CACHE_PROMPT='0', XTIER_PRESTASH_K='0', XTIER_DSPARK_TRUNCATE='0')
     elif o['elastic'] == 'on':   # past ~66 slots the GPU side of a layer is the slower one (planner, 10-26)
         env.update(XTIER_CACHE_ELASTIC='1', XTIER_CACHE_ELASTIC_MAX_SLOTS='68',
                    XTIER_CACHE_ELASTIC_TORCH_GUARD_GIB='1.6')
     if not base and o['cold'] == 'off':
         env.update(XTIER_GPU_PREFILL_MIN='640', XTIER_HYBRID_PREFILL_MAX='640')
+    if not base:
+        env.update(
+            XTIER_CACHE_PROMPT='1',
+            XTIER_PRESTASH_K='8',
+            SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE='1',
+            SGLANG_OPT_DSV41_DSPARK_MID_FOLD='1',
+            SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS='1',
+            SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW='1',
+            SGLANG_OPT_FREEZE_ENV_READS='1',
+            SGLANG_OPT_SMALL_FIELD_COPY_VECTORIZED='1',
+            SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING='1',
+        )
     if not base and o['spec'] == 'on':
         env['XTIER_RECALL'] = '1' if o.get('recall', 'on') == 'on' else '0'
+        env['XTIER_DSPARK_TRUNCATE'] = '0.25'
     if o['spec'] == 'on' and o['verify'] == 'compact':   # budgeted by sps-table.json (run-ds-xtier.sh)
         env['SGLANG_RAGGED_VERIFY_MODE'] = 'compact'
     if o['cold'] != 'off':   # the store holds every expert: written at the first start, reused after

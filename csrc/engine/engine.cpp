@@ -56,7 +56,7 @@ namespace {
 #define XTIER_LANE_TIMING 0          // offline: print per-phase worker idle at the barriers (bench/ds41_lane_timing.py)
 #endif
 #ifndef XTIER_WIDE_ROWS_M
-#define XTIER_WIDE_ROWS_M 4  // largest M>4 that still processes two rows per iteration (4 avoids ZMM spills at M=5..6)
+#define XTIER_WIDE_ROWS_M 2  // largest M that processes two rows per iteration in gate_rows (2 avoids ZMM/GP spills at M=3..6)
 #endif
 // Each switch below preserves every FP32 operation and accumulation order.
 #ifndef XTIER_BALANCED_SMALL_DOWN
@@ -118,10 +118,17 @@ alignas(64) constexpr auto unpack_select=[] {
 }();
 inline __m512bh unpack(const uint8_t *p,const uint8_t *s, const std::array<uint16_t,16>* table=lut.data(), bool mx=false) {
     __m512i v=_mm512_permutexvar_epi64(_mm512_setr_epi64(0,0,0,0,1,1,1,1),_mm512_castsi128_si512(_mm_loadu_si128((const __m128i*)p)));
+    if(mx) {
+        // MXFP4 shares one UE8M0 scale across all 32 weights: single table load + 1-source vpermb (bitwise identical).
+        __m512i idx=_mm512_ternarylogic_epi32(_mm512_multishift_epi64_epi8(_mm512_load_si512(unpack_shift.data()),v),
+                                              _mm512_set1_epi8(0x1E),_mm512_set1_epi16(0x0100),0xEA);
+        __m512i t0=_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*)table[s[0]].data()));
+        return (__m512bh)_mm512_permutexvar_epi8(idx,t0);
+    }
     __m512i idx=_mm512_ternarylogic_epi32(_mm512_multishift_epi64_epi8(_mm512_load_si512(unpack_shift.data()),v),
                                           _mm512_set1_epi8(0x1E),_mm512_load_si512(unpack_select.data()),0xEA);  // (a&b)|c
     __m512i t0=_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*)table[s[0]].data()));
-    __m512i t1=_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*)table[s[mx?0:1]].data()));
+    __m512i t1=_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*)table[s[1]].data()));
     return (__m512bh)_mm512_permutex2var_epi8(t0,idx,t1);
 }
 #if defined(__AVX512VL__)
@@ -568,7 +575,7 @@ public:
         base_threads=base_lanes*nodes;
         smt_threads=n-base_threads;
         const char *es=std::getenv("XTIER_ELASTIC_SMT");
-        elastic_smt=(smt_threads>0)&&(!es||std::string(es)!="0");
+        elastic_smt=(smt_threads>0)&&(es&&std::string(es)=="1");
         if(const char *s=std::getenv("XTIER_SMT_PARK_MS"))smt_park_ms=std::max(0,std::stoi(s));
         if(const char *s=std::getenv("XTIER_SMT_ROUTE_THRESH"))smt_route_thresh=std::max(0,std::stoi(s));
         {
@@ -1097,9 +1104,9 @@ template<int FMT> class Plan: public PlanBase {
             }
         }
 #endif
-        // Rows per iteration: 2 up to M=4 (and M<=XTIER_WIDE_ROWS_M with 2x2xM accumulators
-        // still in registers), 1 beyond. Row results do not depend on R.
-        constexpr int R=(M<=4||M<=XTIER_WIDE_ROWS_M)?2:1;
+        // Rows per iteration: 2 up to XTIER_WIDE_ROWS_M (default 2, avoiding ZMM/GP spills
+        // at M=3..6), 1 beyond. Row results do not depend on R.
+        constexpr int R=(M<=XTIER_WIDE_ROWS_M)?2:1;
         for(int r=begin;r<end;r+=R) {
             __m512 ag[R][M],au[R][M];
             for(int j=0;j<R;j++)for(int t=0;t<M;t++){ag[j][t]=_mm512_setzero_ps();au[j][t]=_mm512_setzero_ps();}
@@ -1114,9 +1121,15 @@ template<int FMT> class Plan: public PlanBase {
                     }
                 }
             }
+            // Reduce all ZMM accumulators to scalars before calling libm std::exp/tanh so the
+            // compiler never spills 512-bit ZMM registers across ABI calls (bitwise identical).
+            float gv[R][M],uv[R][M];
             for(int j=0;j<R;j++)for(int t=0;t<M;t++) {
-                float gate=_mm512_reduce_add_ps(ag[j][t])*scale_gate;
-                float up=_mm512_reduce_add_ps(au[j][t])*scale_up;
+                gv[j][t]=_mm512_reduce_add_ps(ag[j][t])*scale_gate;
+                uv[j][t]=_mm512_reduce_add_ps(au[j][t])*scale_up;
+            }
+            for(int j=0;j<R;j++)for(int t=0;t<M;t++) {
+                float gate=gv[j][t],up=uv[j][t];
                 if(limit>0.f) {
                     // Clamped SwiGLU (DeepSeek V4 Expert): up to [-L,L], gate to (-inf,L].
                     up=std::min(std::max(up,-limit),limit);
@@ -1526,7 +1539,7 @@ template<int FMT> class Plan: public PlanBase {
         const auto &s=shards[node];
         const size_t sizes[6]={IN*(H>>weight_shift),IN*(H>>weight_shift),IN*(H>>scale_shift),IN*(H>>scale_shift),HN*(I>>weight_shift),HN*(I>>scale_shift)};
         const uint8_t *base[6]={s.gate.get(),s.up.get(),s.sg.get(),s.su.get(),s.down.get(),s.sd.get()};
-        constexpr size_t STRIPE=65536;
+        constexpr size_t STRIPE=8192;
 #if XTIER_AVX512
         __m512i acc=_mm512_setzero_si512();
 #else

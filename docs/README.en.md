@@ -104,18 +104,18 @@ In-graph DFly2 Universal Recall (`908` tokens landed), copy `0/4` (299–306 tok
 
 ### DeepSeek V4.1 Flash 1214 / 1017
 
-2-round [agent_bench.py](../bench/agent_bench.py) 64K→500K coding agent (measured 2026-12-15 `v0.2.0` on SGLang `22cc4c02cb` with **`DeepSeek-V4.1-Flash-1214`**, console default **1M single-session**, `48K / 37 slots`, elastic cache + Universal Recall + 100G NVMe KV + zero-seed W-TinyLFU + 2 MiB THP/NUMA + Elastic SMT):
+[agent_bench.py](../bench/agent_bench.py) 64K→500K coding agent & 5-domain `c=1/2/4` suite (measured 2026-12-16 **`v0.2.1`** on SGLang `22cc4c02cb` with **`DeepSeek-V4.1-Flash-1214`**, console default **1M single-session**, `48K / 37 slots`, elastic cache + Universal Recall + adaptive burst swap + `compact` truncation & padded-row skip + MXFP4 1-src `vpermb`):
 
-| DSpark | Round | Cold prefill 64K | Cold prefill 500K | Decode (all / long) | Acceptance | Per step |
+| DSpark | Workload | Cold prefill 64K / 128K | Cold prefill 500K | Decode (all / range) | Acceptance | Per step |
 |---|:-:|---:|---:|---:|---:|---:|
-| **XTier + packs (1214 · 1M)** | 1 | 5,306* | **9,166** | **169.7** / 156.3 | **4.91** / 4.81 | **29.0 ms** |
-|  | 2 | **7,630** | **9,199** | **160.5** / 142.7 | 4.65 / 4.41 | **29.0 ms** |
-| **XTier + packs (1214 · conc)** | c=1/2/4 | — | — | **146.5 / 193.6 / 197.5** (short c=4 net **235.9**) | — | — |
+| **XTier + packs (1214 · 1M · v0.2.1)** | `agent_bench` (101 reqs) | 3,051* / **7,966** | **9,204** | **`182.3`** (med **232.4**; 384K/500K **243.5 / 222.8**) | **4.69** | **`25.5 ms`** |
+| **XTier + packs (1214 · 5-dom `c=1`)** | 2-round mean | — | — | **`131.3`** (R2 **`134.1`**; story `89.2` / JSON **`206.1`**) | 1.9–5.4 | **`24.2 ms`** |
+| **XTier + packs (1214 · conc)** | `c=2 / c=4` (sum) | — | — | prose **`181.5 / 284.4`** · code **`237.9 / 351.4`** (mix4 **`203.6`**) | — | — |
 | Baseline (packs off, 1017) | 1 | 3,318 | 3,627 | — / 65.5 | 3.25 | 50.9 ms |
 
-*\*Round 1 64K includes first-shape kernel compile; R1 256K / 384K / 500K hit `8,859 / 9,127 / 9,166 tok/s`, R2 hits **`9,075 / 9,245 / 9,199 tok/s`**, and all 149 requests across 2 rounds average **`165.5 tok/s`** (`accept 4.79`, `29.0 ms/step`).*
-- **Long-context & 1M single-session (`context_speed.py`, zero-seed 1214)**: 64K cached read **`65,699 tok/s`** (TTFT `1.0 s`); **520K cold prefill `9,907 tok/s`** (`52.5 s`, decode **`107.5–123.7 tok/s`**); **950K single-session (1M window) PASS** at **`69.8 GiB`** peak VRAM (0 OOM, decode **`73.5 tok/s`**, `38.1 ms/step`); host `AnonHugePages = 288.3 GiB`, **`Swap = 0 kB`**, cold boot `147.3 s`, clean stop `15.6–19.7 s`.
-- **Optional 64K single-chunk (`BATCH=65536 / 27 base slots`)**: exact `64,030`-tok single-chunk cold prefill **`9,573 tok/s` (1214) / `9,740 tok/s` (1017)** (`10,073 tok/s` kernel chunk), `500K` cold **`9,360–9,433 tok/s`** (`70.6–71.0 GiB`, 0 OOM). Accuracy: copy 1/2/4-way & post-abuse ALL **`0/8`**, 6×4096 PPL **`1.20903`**, 4-way JPEG **`4/4` `3.06 s`**. See [v0.2.0 report (ZH)](reports/2026-12-15-v0.2.0-sglang-22cc4c0.md).
+*\*Round 1 64K includes first-shape kernel compile; 256K / 384K / 500K cold prefill hit **`9,162 / 9,089 / 9,204 tok/s`**, median cached TTFT `1.46 s`, `100/101` tool calls. 5-domain `c=1` step time drops **`-15.6%`** vs `v0.2.0` (`28.7 → 24.2 ms`), sampled `t=0.6` gains `+26% to +33%` (`zh_story 85.2 / code_py 149.1`).*
+- **Long-context & 1M single-session (`context_speed.py`, 1214 `v0.2.1`)**: 64K decode **`112.0 tok/s`** (`24.94 ms/step`, repeat TTFT `0.93 s`); 520K cold prefill **`9,118 tok/s`** (up to `9,907 tok/s`), decode **`103.0 tok/s`** (`25.43 ms/step`, repeat TTFT `1.71 s`); **950K single-session (1M window) PASS** — cold prefill **`8,866 tok/s`**, decode jumps **`+49.5%`** from `73.5` → **`109.9 tok/s`** (`27.73 ms/step`, peak `117.4 tok/s`, repeat TTFT **`2.56 s`**, 0 OOM).
+- **Optional 64K single-chunk (`BATCH=65536 / 27 base slots`)**: exact `64,030`-tok single-chunk cold prefill **`9,573 tok/s` (1214) / `9,740 tok/s` (1017)**. Accuracy & reliability: greedy `c=1/c=4` copy ALL **`0/8`**, sampled `t=0.6` copy **`0/4`**, `2^32` seq wrap **`0/4`**, 6×4096 PPL **`1.20887`** (lossless vs `1.20903`), `abuse_test` **`34/34` PASS**. See [v0.2.1 report (ZH)](reports/2026-12-16-ds41-1214-c1-optimization.md) & [v0.2.0 report (ZH)](reports/2026-12-15-v0.2.0-sglang-22cc4c0.md).
 
 ### Qwen3.8 Flash Next
 
