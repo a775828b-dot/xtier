@@ -958,6 +958,184 @@ def test_tp_recall_hot_budget_sync():
         runtime._state["pinned"] = None
 
 
+
+
+def test_multimodal_pad_value_sanitization():
+    """SGLang 62-bit multimodal pad_values in req.origin_input_ids must act as segment sentinels everywhere."""
+    import tempfile
+    from xtier.packs.speculative.recall import core, gpu_suffix, runtime
+
+    vocab_size = 129280
+    ident = {"tokenizer_digest": "mm-test-digest", "vocab_size": vocab_size, "model": "mm-test"}
+    # Exact 62-bit SGLang pad_value from production crash (low32 negative) + a twin whose low32 is positive int32.
+    PAD_NEG32 = 3938197108479380581          # 0x36a749679a624c65 -> low32 = -1704833947
+    PAD_POS32 = 0x36A749675A624C65           # low32 = +1516391525 (>> vocab_size if blindly cast to int32!)
+    assert PAD_POS32 >= core.MAX_TOKEN_ID and (PAD_POS32 & 0xFFFFFFFF) > vocab_size
+
+    # 8a. Exact reproduction of friend crash: >200K multimodal prompt where phrase precedes 4 text tokens + image pads.
+    prefix = [1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008]
+    four_valid = [7422, 3028, 30757, 271]
+    filler_hi = [2000 + (i % 500) for i in range(160000)]
+    filler_lo = [3000 + (i % 500) for i in range(50000)]
+    prompt_200k = (
+        filler_hi
+        + prefix + four_valid + [PAD_NEG32] * 32 + [PAD_POS32] * 32
+        + filler_lo
+        + [4100, 4101, 4102, 4103]
+    )
+    assert len(prompt_200k) > 200000
+
+    rec = core.RecallRecord(None, ident, backend="memory", gib=0.0625)
+    eng = core.RecallEngine(rec, gamma=5, async_add=False, environ={"XTIER_RECALL_SUFFIX_MIN": "8"})
+    eng.begin_stream("mm1", prompt_200k)
+    eng.extend_stream("mm1", prefix)
+
+    # build_plan (W=12 -> W-1=11) must stop cleanly at real=4 ([7422, 3028, 30757, 271]) and emit ZERO pad_values!
+    req = types.SimpleNamespace(
+        rid="mm1",
+        origin_input_ids=prompt_200k,
+        output_ids=list(prefix),
+        cached_tokens=0,
+        finished=lambda: False,
+    )
+    plan, entries = runtime.build_plan(eng, [req], gamma=5)
+    assert plan[0, 0] == 4, f"expected real=4 before image pad, got {plan[0, 0]} plan={plan[0].tolist()}"
+    assert plan[0, 3:7].tolist() == four_valid, plan[0].tolist()
+    assert all(0 <= int(x) < vocab_size for x in plan[0, 2:].tolist()), plan[0].tolist()
+
+    # device_merge must only overwrite 4 slots and never write out-of-vocab ids.
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dt = torch.full((1, 5), 99, dtype=torch.int64, device=dev)
+    conf = torch.full((1, 5), 0.5, dtype=torch.float32, device=dev)
+    vids = torch.zeros((1, 6), dtype=torch.int64, device=dev)
+    vids[0, 0] = prefix[-1]
+    ok_pos = runtime.device_merge(
+        torch.from_numpy(plan).to(dev),
+        torch.tensor([len(prompt_200k) + len(prefix) - 1], dtype=torch.int64, device=dev),
+        torch.tensor([prefix[-1]], dtype=torch.int64, device=dev),
+        dt,
+        conf,
+        gamma=5,
+        verify_ids=vids,
+    )
+    assert ok_pos[0].tolist() == [True, True, True, True, False], ok_pos
+    assert dt[0].tolist() == four_valid + [99], dt
+    assert vids[0, 1:].tolist() == four_valid + [99], vids
+
+    # 8b. Non-shadowing: a later occurrence immediately followed by an image pad must not shadow an earlier text hit.
+    sfx = core._OwnSuffixIndex(min_match=4, max_token_id=vocab_size)
+    key8 = [510, 511, 512, 513, 514, 515, 516, 517]
+    good_cont = [601, 602, 603, 604, 605]
+    sfx.extend(key8 + good_cont + [700, 701] + key8 + [PAD_NEG32, PAD_POS32, 702, 703])
+    hit = sfx.match_suffix(np.array(key8, dtype=np.int64), n_tok=5)
+    assert hit is not None and hit[2] == 5 and hit[1][:5].tolist() == good_cont, hit
+    # Two sentinel runs must never match each other.
+    assert sfx.match_suffix(np.array([PAD_NEG32] * 8, dtype=np.int64), n_tok=5) is None
+    assert sfx.match_suffix(np.array([-1] * 8, dtype=np.int64), n_tok=5) is None
+
+    # 8c. _Stream + _own_candidate near end of prompt with image pads.
+    win16 = list(range(800, 816))
+    rec2 = core.RecallRecord(None, ident, backend="memory", gib=0.0625)
+    eng2 = core.RecallEngine(rec2, gamma=5, async_add=False, environ={"XTIER_RECALL_SUFFIX_MIN": "0"})
+    eng2.begin_stream("mm2", win16 + [820, 821, 822] + [PAD_POS32] * 10 + [850, 851])
+    eng2.extend_stream("mm2", win16)
+    prop2 = eng2.propose("mm2", n=11)
+    assert prop2 is not None and prop2.real == 3 and prop2.tokens[:3].tolist() == [820, 821, 822], prop2
+    assert all(0 <= int(x) < vocab_size for x in prop2.tokens.tolist()), prop2.tokens
+
+    # 8d. RecallRecord splits on pad_values (no int32 wrap corruption, no cross-image n-gram bridge) + legacy disk guard.
+    with tempfile.TemporaryDirectory() as td:
+        rec_d = core.RecallRecord(td, ident, backend="disk", gib=0.0625)
+        seg_a = list(range(900, 924))
+        seg_b = list(range(950, 974))
+        added = rec_d.add(seg_a + [PAD_POS32] * 20 + [PAD_NEG32] * 20 + seg_b)
+        assert added == len(seg_a) + len(seg_b), added
+        # Querying tail of seg_a must NOT continue into seg_b or PAD_POS32!
+        lu = rec_d.lookup(np.array(seg_a[-16:], dtype=np.int64))
+        if lu is not None:
+            assert rec_d.continuation(lu[0], 5, min_n=1) is None
+        # Querying seg_a[:16] stops cleanly at end of seg_a (8 tokens), zero pad_values.
+        lu2 = rec_d.lookup(np.array(seg_a[:16], dtype=np.int64))
+        assert lu2 is not None
+        c2 = rec_d.continuation(lu2[0], 12, min_n=1)
+        assert c2 is not None and c2.tolist() == seg_a[16:], c2
+        # Simulate legacy dirty int32 value >= vocab_size already in chunk: continuation must still stop before it.
+        seq0 = 0
+        rec_d.store._chunks[seq0][18] = vocab_size + 777
+        c3 = rec_d.continuation(16, 8, min_n=1)
+        assert c3 is not None and c3.tolist() == seg_a[16:18], c3
+        rec_d.close()
+
+    # 8e. Prompt ending on image pad_value (anchor >= vocab_size) cleanly produces no plan.
+    req_end_img = types.SimpleNamespace(
+        rid="mm_img_tail",
+        origin_input_ids=list(range(100, 140)) + [PAD_NEG32],
+        output_ids=[],
+        cached_tokens=0,
+        finished=lambda: False,
+    )
+    plan_img, _ = runtime.build_plan(eng, [req_end_img], gamma=5)
+    assert plan_img[0, 0] == 0, plan_img[0].tolist()
+
+    # 8f. Defense-in-depth in build_plan when an engine somehow yields bad tokens + no st.pending leak.
+    class _BadEng:
+        max_token_id = vocab_size
+        def __init__(self):
+            self.fb = []
+        def stream_out_len(self, rid): return 0
+        def begin_stream(self, rid, origin, cached_len=0): pass
+        def extend_stream(self, rid, new_ids): pass
+        def propose(self, rid, n=None):
+            return core.Proposal(
+                tokens=np.array([PAD_NEG32, PAD_POS32, 1, 2, 3, 4, 5, 6, 7, 8, 9], dtype=np.int64),
+                source="own", tier=0, match_len=8, real=11,
+            )
+        def feedback(self, rid, landed, used=True):
+            self.fb.append((rid, landed, used))
+
+    bad_eng = _BadEng()
+    req_bad = types.SimpleNamespace(
+        rid="bad_row", origin_input_ids=[10, 20, 30], output_ids=[], cached_tokens=0, finished=lambda: False
+    )
+    plan_bad, entries_bad = runtime.build_plan(bad_eng, [req_bad], gamma=5)
+    assert plan_bad[0, 0] == 0 and entries_bad[0][1] == 0, (plan_bad[0], entries_bad[0])
+    assert bad_eng.fb == [("bad_row", 0, False)], bad_eng.fb
+
+    # 8g. GPU GpuSuffixPool: 62-bit PAD_POS32 (positive low32!) and PAD_NEG32 must never enter draft_tokens or write -1.
+    if torch.cuda.is_available():
+        pool = gpu_suffix.GpuSuffixPool(torch.device("cuda"), max_slots=4, max_token_id=vocab_size)
+        p_gpu = (
+            [7001, 7002, 7003, 7004, 7005, 7006, 7007, 7008]
+            + [7422, 3028, 30757]
+            + [PAD_POS32] * 16 + [PAD_NEG32] * 16
+            + [7500, 7501, 7502, 7503, 7504, 7505, 7506, 7507]
+            + [7001, 7002, 7003, 7004, 7005, 7006, 7007, 7008]
+        )
+        req_g = types.SimpleNamespace(rid="gpu_mm", origin_input_ids=p_gpu, output_ids=[], finished=lambda: False)
+        assert pool.sync_batch([req_g])
+        dt_g = torch.tensor([[55, 56, 57, 58, 59]], dtype=torch.int64, device="cuda")
+        ow_g = torch.zeros((1, 5), dtype=torch.uint8, device="cuda")
+        conf_g = torch.full((1, 5), 0.5, dtype=torch.float32, device="cuda")
+        pool.propose_after(
+            bs=1,
+            gamma=5,
+            seq_lens=torch.tensor([len(p_gpu) - 1], dtype=torch.int64, device="cuda"),
+            anchors=torch.tensor([p_gpu[-1]], dtype=torch.int64, device="cuda"),
+            draft_tokens=dt_g,
+            overwrite=ow_g,
+            confidence=conf_g,
+            min_match=6,
+            min_conf=0.35,
+        )
+        torch.cuda.synchronize()
+        # Only the 3 real tokens before PAD_POS32 are copied; slots 3..4 keep neural drafts [58, 59]!
+        assert dt_g[0].tolist() == [7422, 3028, 30757, 58, 59], dt_g[0].tolist()
+        assert ow_g[0].tolist() == [1, 1, 1, 0, 0], ow_g[0].tolist()
+        assert all(0 <= x < vocab_size for x in dt_g[0].tolist())
+
+    print("[PASS] 8. Multimodal 62-bit pad_value sanitization (CPU Recall, Record, GpuSuffixPool, build_plan)")
+
+
 def main():
     try:
         test_cpu_suffix_and_propose_after()
@@ -967,6 +1145,7 @@ def main():
         test_dfly_adapter_inside_cuda_graph()
         test_install_idempotency_and_cleanup()
         test_tp_recall_hot_budget_sync()
+        test_multimodal_pad_value_sanitization()
         print("ALL recall_universal_check TESTS PASSED")
     except Exception as e:
         import traceback

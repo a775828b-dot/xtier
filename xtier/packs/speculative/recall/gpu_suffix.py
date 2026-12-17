@@ -21,6 +21,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .core import MAX_TOKEN_ID, _vocab_limit
+
 logger = logging.getLogger(__name__)
 
 MAX_SLOTS = 8
@@ -84,6 +86,10 @@ def _suffix_insert_kernel(
     t3 = tl.load(h_ptr + end - 2)
     t4 = tl.load(h_ptr + end - 1)
     t5 = tl.load(h_ptr + end)
+    if t0 < 0 or t1 < 0 or t2 < 0 or t3 < 0 or t4 < 0 or t5 < 0:
+        return
+    if tl.load(h_ptr + end + 1) < 0:
+        return
     key = _hash6_u64(t0, t1, t2, t3, t4, t5)
     slot0 = (key.to(tl.uint64) & HT_MASK_C).to(tl.int32)
     k_ptr = HT_KEYS + HT_BASE
@@ -234,14 +240,22 @@ def _probe_and_chain_one(
                             if ml < 16:
                                 cap_k = tl.minimum(cap_k, 2 * ml)
                             if cap_k >= 1:
+                                wrote = zero_i32
+                                stop_copy = zero_i32
                                 for k in range(0, cap_k):
-                                    ntok = tl.load(h_ptr + found_pos + 1 + k)
-                                    tl.store(d_ptr + p + k, ntok.to(d_ptr.dtype.element_ty))
-                                    if HAS_OW:
-                                        tl.store(ow_ptr + p + k, tl.full((), 1, ow_ptr.dtype.element_ty))
-                                    if HAS_CONF:
-                                        tl.store(conf_ptr + p + k, tl.full((), 1.0, conf_ptr.dtype.element_ty))
-                                matched = one_i32
+                                    if stop_copy == 0:
+                                        ntok = tl.load(h_ptr + found_pos + 1 + k)
+                                        if ntok < 0:
+                                            stop_copy = one_i32
+                                        else:
+                                            tl.store(d_ptr + p + k, ntok.to(d_ptr.dtype.element_ty))
+                                            if HAS_OW:
+                                                tl.store(ow_ptr + p + k, tl.full((), 1, ow_ptr.dtype.element_ty))
+                                            if HAS_CONF:
+                                                tl.store(conf_ptr + p + k, tl.full((), 1.0, conf_ptr.dtype.element_ty))
+                                            wrote = one_i32
+                                if wrote != 0:
+                                    matched = one_i32
     return matched
 
 
@@ -457,12 +471,26 @@ def onehot_masked(
     )
 
 
-class GpuSuffixPool:
-    """Pooled fixed-address GPU 4-gram suffix tables for active requests (~0.95 MiB/slot)."""
+def _to_sanitized_i32(tokens, max_token_id: int) -> np.ndarray:
+    arr64 = np.asarray(tokens, dtype=np.int64).ravel()
+    if arr64.size == 0:
+        return np.zeros(0, dtype=np.int32)
+    lim = int(max_token_id) if max_token_id and int(max_token_id) > 0 else MAX_TOKEN_ID
+    bad = (arr64 < 0) | (arr64 >= lim)
+    if bad.any():
+        arr64 = arr64.copy()
+        arr64[bad] = -1
+    return arr64.astype(np.int32, copy=False)
 
-    def __init__(self, device: torch.device, max_slots: int = MAX_SLOTS) -> None:
+
+class GpuSuffixPool:
+    """Pooled fixed-address GPU 6-gram suffix tables for active requests (~0.95 MiB/slot)."""
+
+    def __init__(self, device: torch.device, max_slots: int = MAX_SLOTS,
+                 max_token_id: int = MAX_TOKEN_ID) -> None:
         self.device = torch.device(device)
         self.max_slots = int(max_slots)
+        self.max_token_id = _vocab_limit(max_token_id=max_token_id)
         self.hist = torch.zeros((self.max_slots, HIST_CAP), dtype=torch.int32, device=self.device)
         self.ht_keys = torch.zeros((self.max_slots, HT_CAP), dtype=torch.int64, device=self.device)
         self.ht_pos = torch.full((self.max_slots, HT_CAP), -1, dtype=torch.int32, device=self.device)
@@ -520,7 +548,7 @@ class GpuSuffixPool:
 
     def _rebuild_slot(self, slot: int, tokens: np.ndarray, total_len: int, out_len: int) -> None:
         keep_max = HIST_CAP - SLIDE_MARGIN
-        arr = np.asarray(tokens, dtype=np.int32).ravel()
+        arr = _to_sanitized_i32(tokens, self.max_token_id)
         if arr.size > keep_max:
             arr = arr[-keep_max:]
         n = int(arr.size)
@@ -561,24 +589,24 @@ class GpuSuffixPool:
             slot = self._alloc_slot(rid)
             keep_max = HIST_CAP - SLIDE_MARGIN
             if n_out >= keep_max:
-                tail = np.asarray(output_ids[-keep_max:], dtype=np.int32)
+                tail = _to_sanitized_i32(output_ids[-keep_max:], self.max_token_id)
             elif total <= keep_max:
                 if n_out:
                     tail = np.concatenate((
-                        np.asarray(origin_ids, dtype=np.int32),
-                        np.asarray(output_ids, dtype=np.int32),
+                        _to_sanitized_i32(origin_ids, self.max_token_id),
+                        _to_sanitized_i32(output_ids, self.max_token_id),
                     ))
                 else:
-                    tail = np.asarray(origin_ids, dtype=np.int32)
+                    tail = _to_sanitized_i32(origin_ids, self.max_token_id)
             else:
                 need_orig = keep_max - n_out
                 if n_out:
                     tail = np.concatenate((
-                        np.asarray(origin_ids[-need_orig:], dtype=np.int32),
-                        np.asarray(output_ids, dtype=np.int32),
+                        _to_sanitized_i32(origin_ids[-need_orig:], self.max_token_id),
+                        _to_sanitized_i32(output_ids, self.max_token_id),
                     ))
                 else:
-                    tail = np.asarray(origin_ids[-keep_max:], dtype=np.int32)
+                    tail = _to_sanitized_i32(origin_ids[-keep_max:], self.max_token_id)
             self._rebuild_slot(slot, tail, total, n_out)
             return slot
 
@@ -594,15 +622,15 @@ class GpuSuffixPool:
             need_orig = max(0, keep_max - n_out)
             if need_orig > 0:
                 tail = np.concatenate((
-                    np.asarray(origin_ids[-need_orig:], dtype=np.int32),
-                    np.asarray(output_ids, dtype=np.int32),
+                    _to_sanitized_i32(origin_ids[-need_orig:], self.max_token_id),
+                    _to_sanitized_i32(output_ids, self.max_token_id),
                 ))
             else:
-                tail = np.asarray(output_ids[-keep_max:], dtype=np.int32)
+                tail = _to_sanitized_i32(output_ids[-keep_max:], self.max_token_id)
             self._rebuild_slot(slot, tail, total, n_out)
             return slot
 
-        new_arr = np.asarray(output_ids[prev_out:n_out], dtype=np.int32)
+        new_arr = _to_sanitized_i32(output_ids[prev_out:n_out], self.max_token_id)
         if delta <= self._host_inc_cap:
             r = self._ring_idx
             self._host_inc[r, slot, :delta].copy_(torch.from_numpy(new_arr))

@@ -51,6 +51,10 @@ except ImportError:  # pragma: no cover
 
 CHUNK_IDS = 1 << 20
 SENTINEL = -1
+# SGLang encodes multimodal placeholders in req.origin_input_ids as 62-bit pad_values starting at
+# MM_PAD_SHIFT_VALUE = 1_000_000 (sglang/srt/managers/req_types.py). Any id outside [0, max_token_id)
+# is treated as a segment sentinel, never indexed or proposed as a draft token.
+MAX_TOKEN_ID = 1_000_000
 WINDOW = 16
 DEDUP_RUN = 128
 OVERLAP = 32
@@ -218,6 +222,38 @@ def tier_of(match_len: int) -> int:
     if match_len >= 32:
         return 1
     return 0
+
+
+def _vocab_limit(identity: Optional[dict] = None, max_token_id: Optional[int] = None) -> int:
+    if max_token_id is not None:
+        try:
+            vi = int(max_token_id)
+            if vi > 0:
+                return min(vi, MAX_TOKEN_ID)
+        except (TypeError, ValueError):
+            pass
+    if identity:
+        v = identity.get("vocab_size")
+        if v is not None:
+            try:
+                vi = int(v)
+                if vi > 0:
+                    return min(vi, MAX_TOKEN_ID)
+            except (TypeError, ValueError):
+                pass
+    return MAX_TOKEN_ID
+
+
+def _sanitize_ids(toks, max_token_id: int = MAX_TOKEN_ID) -> np.ndarray:
+    arr = np.asarray(toks, dtype=np.int64).ravel()
+    if arr.size == 0:
+        return arr
+    lim = int(max_token_id) if max_token_id and int(max_token_id) > 0 else MAX_TOKEN_ID
+    bad = (arr < 0) | (arr >= lim)
+    if bad.any():
+        arr = arr.copy()
+        arr[bad] = SENTINEL
+    return arr
 
 
 def _segments(keep: np.ndarray, overlap: int) -> List[Tuple[int, int]]:
@@ -861,6 +897,7 @@ class RecallRecord:
         self.shared = False
         self.synced = 0
         self.identity = dict(identity or {})
+        self.max_token_id = _vocab_limit(self.identity)
         self.identity_on_disk: dict = {}
         self.read_only = bool(read_only)
         self.writer = True
@@ -1148,7 +1185,7 @@ class RecallRecord:
             return
         e = self._hot_buf[slot, :k].astype(np.int64)
         h = _window_hashes(e[:m + WINDOW - 1])
-        cs = np.concatenate(([0], np.cumsum(e < 0, dtype=np.int64)))
+        cs = np.concatenate(([0], np.cumsum((e < 0) | (e >= self.max_token_id), dtype=np.int64)))
         idx = np.flatnonzero((cs[span:span + m] - cs[:m]) == 0)
         if idx.size == 0:
             return
@@ -1196,7 +1233,7 @@ class RecallRecord:
         if m <= 0:
             return
         h = _window_hashes(a[:m + WINDOW - 1])
-        bad = a < 0
+        bad = (a < 0) | (a >= self.max_token_id)
         cs = np.concatenate(([0], np.cumsum(bad, dtype=np.int64)))
         idx = np.flatnonzero((cs[span:span + m] - cs[:m]) == 0)
         if idx.size == 0:
@@ -1217,7 +1254,7 @@ class RecallRecord:
             if m <= 0:
                 continue
             h = _window_hashes_w(aw[:m + w - 1], w)
-            cs = np.concatenate(([0], np.cumsum(aw < 0, dtype=np.int64)))
+            cs = np.concatenate(([0], np.cumsum((aw < 0) | (aw >= self.max_token_id), dtype=np.int64)))
             idx = np.flatnonzero((cs[span:span + m] - cs[:m]) == 0)
             if idx.size == 0:
                 continue
@@ -1315,10 +1352,21 @@ class RecallRecord:
         if not self.writer or self.add_blocked:
             return 0
         a = np.asarray(ids, dtype=np.int64).ravel()
-        if a.size and int(a.min()) < 0:
-            a = a[a >= 0]
         if a.size < WINDOW:
             return 0
+        bad = (a < 0) | (a >= self.max_token_id)
+        if not bad.any():
+            runs = [a]
+        else:
+            good = ~bad
+            pad = np.empty(good.size + 2, dtype=bool)
+            pad[0] = pad[-1] = False
+            pad[1:-1] = good
+            starts = np.flatnonzero(pad[1:] & ~pad[:-1])
+            ends = np.flatnonzero(~pad[1:] & pad[:-1])
+            runs = [a[s:e] for s, e in zip(starts.tolist(), ends.tolist()) if e - s >= WINDOW]
+            if not runs:
+                return 0
         if self.backend == "disk":
             try:
                 if shutil.disk_usage(self.dir).free < self.min_free_bytes:
@@ -1332,10 +1380,10 @@ class RecallRecord:
                     return 0
                 try:
                     self._absorb(*self.store.sync(True), exclusive=True)
-                    return self._add_locked(a)
+                    return sum(self._add_locked(seg) for seg in runs)
                 finally:
                     self.store.unlock()
-        return self._add_locked(a)
+        return sum(self._add_locked(seg) for seg in runs)
 
     def _add_locked(self, a: np.ndarray) -> int:
         """The append itself; a shared record holds the exclusive directory lock around it."""
@@ -1414,14 +1462,14 @@ class RecallRecord:
             if r is not None and all(r[0] != o[0] for o in out):
                 out.append((int(r[0]), int(r[1])))
 
-        if t.size >= WINDOW:
+        if t.size >= WINDOW and not ((t[-WINDOW:] < 0) | (t[-WINDOW:] >= self.max_token_id)).any():
             hh = _hash_window_int(t[-WINDOW:].tolist()) if h is None else h
             if self._hot_n and self.hot_ids:
                 add(self._hot_lookup(t, hh, max_back))
             add(self._cold_lookup(t, max_back, hh))
         if self._short and self.end_pos - self.base_pos >= WINDOW:
             for w, sk, sp in self._short:
-                if t.size < w:
+                if t.size < w or ((t[-w:] < 0) | (t[-w:] >= self.max_token_id)).any():
                     continue
                 hw = _hash_window_int(t[-w:].tolist())
                 s = _mix_int(hw) & self._smask
@@ -1450,7 +1498,7 @@ class RecallRecord:
         if self.end_pos - self.base_pos < WINDOW:
             return None
         for w, sk, sp in self._short:
-            if t.size < w:
+            if t.size < w or ((t[-w:] < 0) | (t[-w:] >= self.max_token_id)).any():
                 continue
             h = _hash_window_int(t[-w:].tolist())
             s = _mix_int(h) & self._smask
@@ -1478,6 +1526,8 @@ class RecallRecord:
     def _long_lookup(self, t: np.ndarray, max_back: int, h: Optional[int]) -> Optional[Tuple[int, int]]:
         """The 16-id lookup. In heat mode the hot zone is asked too and wins when its match is at least as long; its positions are
         >= HOT_FLAG and work with :meth:`continuation` and :meth:`credit` like cold ones."""
+        if ((t[-WINDOW:] < 0) | (t[-WINDOW:] >= self.max_token_id)).any():
+            return None
         if h is None:
             h = _hash_window_int(t[-WINDOW:].tolist())
         rh = self._hot_lookup(t, h, max_back) if (self._hot_n and self.hot_ids) else None
@@ -1534,9 +1584,9 @@ class RecallRecord:
             seg = self._read(pos, end)
         if seg is None:
             return None
-        neg = np.flatnonzero(seg < 0)
-        if neg.size:
-            seg = seg[:int(neg[0])]
+        bad = np.flatnonzero((seg < 0) | (seg >= self.max_token_id))
+        if bad.size:
+            seg = seg[:int(bad[0])]
         if seg.size < min_n:
             return None
         return seg
@@ -1763,9 +1813,11 @@ class _QStore:
     """key -> reply ids. With a directory: one file per key under <dir>/qhash (atomic replace, read on every get,
     so every process sharing the directory sees it and it survives a restart); else an in-process dict."""
 
-    def __init__(self, directory: Optional[str], read_only: bool = False, cap: int = QHASH_CAP) -> None:
+    def __init__(self, directory: Optional[str], read_only: bool = False, cap: int = QHASH_CAP,
+                 max_token_id: int = MAX_TOKEN_ID) -> None:
         self.cap = max(4, int(cap))
         self.read_only = bool(read_only)
+        self.max_token_id = _vocab_limit(max_token_id=max_token_id)
         self.dir: Optional[str] = None
         self._mem: Dict[str, np.ndarray] = {}
         self._lock = threading.Lock()
@@ -1801,7 +1853,7 @@ class _QStore:
         if self.read_only:
             return 0
         a = np.asarray(out, dtype=np.int64).ravel()[:QHASH_MAX_ANS]
-        if a.size < QHASH_MIN_ANS or int(a.min()) < 0 or int(a.max()) > 0x7FFFFFFF:
+        if a.size < QHASH_MIN_ANS or int(a.min()) < 0 or int(a.max()) >= self.max_token_id:
             return 0
         a32 = a.astype("<i4")
         with self._lock:
@@ -1957,11 +2009,13 @@ def _hash4_vec(a: np.ndarray) -> np.ndarray:
 class _OwnSuffixIndex:
     """Fast per-stream 4-gram suffix index over the full recent prompt + output (Strata SuffixDrafter style)."""
 
-    __slots__ = ("hist", "n", "cap", "table", "min_match")
+    __slots__ = ("hist", "n", "cap", "table", "min_match", "max_token_id")
 
-    def __init__(self, cap: int = OWN_SUFFIX_CAP, min_match: int = OWN_SUFFIX_GRAM) -> None:
+    def __init__(self, cap: int = OWN_SUFFIX_CAP, min_match: int = OWN_SUFFIX_GRAM,
+                 max_token_id: int = MAX_TOKEN_ID) -> None:
         self.cap = max(256, int(cap))
         self.min_match = max(OWN_SUFFIX_GRAM, int(min_match))
+        self.max_token_id = _vocab_limit(max_token_id=max_token_id)
         self.hist = np.empty(min(4096, self.cap), dtype=np.int64)
         self.n = 0
         self.table: Dict[int, list] = {}
@@ -1985,7 +2039,7 @@ class _OwnSuffixIndex:
         self.extend(tail)
 
     def extend(self, toks) -> None:
-        arr = np.asarray(toks, dtype=np.int64).ravel()
+        arr = _sanitize_ids(toks, self.max_token_id)
         m = int(arr.size)
         if m == 0:
             return
@@ -2003,9 +2057,13 @@ class _OwnSuffixIndex:
         lo = max(0, start - (OWN_SUFFIX_GRAM - 1))
         seg = self.hist[lo:self.n]
         hashes = _hash4_vec(seg).tolist()
+        has_neg = bool((seg < 0).any())
+        valid4 = ((seg[:-3] >= 0) & (seg[1:-2] >= 0) & (seg[2:-1] >= 0) & (seg[3:] >= 0)).tolist() if has_neg else None
         base_end = lo + OWN_SUFFIX_GRAM - 1
         tbl = self.table
         for idx, hv in enumerate(hashes):
+            if valid4 is not None and not valid4[idx]:
+                continue
             end = base_end + idx
             bucket = tbl.get(hv)
             if bucket is None:
@@ -2020,7 +2078,12 @@ class _OwnSuffixIndex:
         tlen = int(tail.size)
         if tlen < mm or self.n < mm + 1 or n_tok <= 0:
             return None
-        hv = _hash4_int(int(tail[-4]), int(tail[-3]), int(tail[-2]), int(tail[-1]))
+        lim_tok = self.max_token_id
+        t3, t2, t1, t0 = int(tail[-4]), int(tail[-3]), int(tail[-2]), int(tail[-1])
+        if (t0 < 0 or t0 >= lim_tok or t1 < 0 or t1 >= lim_tok
+                or t2 < 0 or t2 >= lim_tok or t3 < 0 or t3 >= lim_tok):
+            return None
+        hv = _hash4_int(t3, t2, t1, t0)
         cands = self.table.get(hv)
         if not cands:
             return None
@@ -2034,12 +2097,15 @@ class _OwnSuffixIndex:
                 continue
             if end < 3 or end >= n - 1:
                 continue
-            if (hist[end] != tail[-1] or hist[end - 1] != tail[-2]
-                    or hist[end - 2] != tail[-3] or hist[end - 3] != tail[-4]):
+            nxt = int(hist[end + 1])
+            if nxt < 0 or nxt >= lim_tok:
+                continue
+            if (hist[end] != t0 or hist[end - 1] != t1
+                    or hist[end - 2] != t2 or hist[end - 3] != t3):
                 continue
             lim = min(max_cmp, end + 1)
             ml = 4
-            while ml < lim and hist[end - ml] == tail[tlen - 1 - ml]:
+            while ml < lim and hist[end - ml] >= 0 and hist[end - ml] == tail[tlen - 1 - ml]:
                 ml += 1
             if ml > best_len:
                 best_len = ml
@@ -2057,18 +2123,25 @@ class _OwnSuffixIndex:
         if real <= 0:
             return None
         cont = hist[best_end + 1:best_end + 1 + real].copy()
+        bad = np.flatnonzero((cont < 0) | (cont >= lim_tok))
+        if bad.size:
+            real = int(bad[0])
+            if real <= 0:
+                return None
+            cont = cont[:real]
         if real < n_tok:
             cont = np.concatenate((cont, np.full(n_tok - real, cont[-1], dtype=np.int64)))
         return best_len, cont, real
 
 class _Stream:
-    __slots__ = ("ctx", "n", "h", "own", "prev", "cooldown", "pending", "own_ema", "prompt_tail", "offers",
+    __slots__ = ("ctx", "n", "h", "valid_run", "own", "prev", "cooldown", "pending", "own_ema", "prompt_tail", "offers",
                  "out_len", "last_seen", "q_keys", "q_ans", "q_pos", "q_run", "q_exp", "q_gram", "sfx")
 
     def __init__(self, own_ema: float) -> None:
         self.ctx = np.empty(1024, dtype=np.int64)
         self.n = 0
         self.h = 0
+        self.valid_run = 0
         self.own: Dict[int, int] = {}
         self.prev = -1
         self.cooldown = 0
@@ -2086,7 +2159,7 @@ class _Stream:
         self.sfx: Optional[_OwnSuffixIndex] = None
         self.last_seen = time.monotonic()
 
-    def append(self, toks) -> None:
+    def append(self, toks, max_token_id: int = MAX_TOKEN_ID) -> None:
         if isinstance(toks, np.ndarray):
             toks = toks.tolist()
         n = self.n
@@ -2098,20 +2171,29 @@ class _Stream:
             nc = np.empty(cap, dtype=np.int64)
             nc[:n] = self.ctx[:n]
             self.ctx = nc
-        ctx, h, own, prev = self.ctx, self.h, self.own, self.prev
+        lim = int(max_token_id) if max_token_id and int(max_token_id) > 0 else MAX_TOKEN_ID
+        ctx, h, vr, own, prev = self.ctx, self.h, self.valid_run, self.own, self.prev
         for t in toks:
             t = int(t)
+            if t < 0 or t >= lim:
+                ctx[n] = SENTINEL
+                n += 1
+                vr = 0
+                prev = -1
+                continue
             ctx[n] = t
             n += 1
-            if n > WINDOW:
+            vr += 1
+            if vr > WINDOW:
                 h = _roll_int(h, int(ctx[n - WINDOW - 1]), t)
-            elif n == WINDOW:
-                h = _hash_window_int(ctx[:WINDOW].tolist())
+            elif vr == WINDOW:
+                h = _hash_window_int(ctx[n - WINDOW:n].tolist())
             else:
+                prev = -1
                 continue
             prev = own.get(h, -1)
             own[h] = n
-        self.n, self.h, self.prev = n, h, prev
+        self.n, self.h, self.valid_run, self.prev = n, h, vr, prev
 
 
 class RecallEngine:
@@ -2124,6 +2206,7 @@ class RecallEngine:
                  prior_weight: float = 2.0, decay: float = 0.98, min_n: int = 2, own_alpha: float = 0.25,
                  qhash: Optional[bool] = None, environ=None):
         self.record = record
+        self.max_token_id = _vocab_limit(getattr(record, "identity", None), getattr(record, "max_token_id", None))
         self.gamma = int(gamma)
         self.min_match = max(WINDOW, int(min_match))
         self.suffix_min = _parse_suffix_min(environ)
@@ -2156,7 +2239,7 @@ class RecallEngine:
         self._qs: Optional[_QStore] = None
         if qhash:
             self._qs = _QStore(record.dir if getattr(record, "backend", "") == "disk" else None,
-                               read_only=not record.writer)
+                               read_only=not record.writer, max_token_id=self.max_token_id)
         self.qhash_hits = 0
         self.qhash_realigns = 0
         self._q: Optional[queue.Queue] = None
@@ -2262,16 +2345,17 @@ class RecallEngine:
 
     # -- streams ---------------------------------------------------------------------------------
     def begin_stream(self, rid, prompt_ids, cached_len: int = 0) -> None:
-        p = np.asarray(prompt_ids, dtype=np.int64).ravel()
+        raw_p = np.asarray(prompt_ids, dtype=np.int64).ravel()
+        p = _sanitize_ids(raw_p, self.max_token_id)
         st = _Stream(self._own_global)
         st.prompt_tail = p[-64:].copy()
-        st.append(p[-MAX_BACK:])
+        st.append(p[-MAX_BACK:], max_token_id=self.max_token_id)
         if self.suffix_min > 0 and p.size >= self.suffix_min:
-            sfx = _OwnSuffixIndex(min_match=self.suffix_min)
+            sfx = _OwnSuffixIndex(min_match=self.suffix_min, max_token_id=self.max_token_id)
             sfx.extend(p[-OWN_SUFFIX_CAP:])
             st.sfx = sfx
         if self._qs is not None:
-            st.q_keys = _qhash_keys(p)
+            st.q_keys = _qhash_keys(raw_p)
             ans = self._qs.get(st.q_keys)
             if ans is not None:
                 st.q_ans, st.q_pos, st.q_run = ans, 0, QHASH_START_L
@@ -2285,7 +2369,7 @@ class RecallEngine:
     def extend_stream(self, rid, new_ids) -> None:
         st = self._streams.get(rid)
         if st is not None and len(new_ids):
-            st.append(new_ids)
+            st.append(new_ids, max_token_id=self.max_token_id)
             if st.sfx is not None:
                 st.sfx.extend(new_ids)
             st.out_len += len(new_ids)
@@ -2359,6 +2443,9 @@ class RecallEngine:
         if ans is None or st.q_pos < 0:
             return None
         cont = ans[st.q_pos:st.q_pos + n_tok]
+        bad = np.flatnonzero((cont < 0) | (cont >= self.max_token_id))
+        if bad.size:
+            cont = cont[:int(bad[0])]
         real = int(cont.size)
         if real < min(self.min_n, n_tok):
             return None
@@ -2383,9 +2470,11 @@ class RecallEngine:
     def _own_candidate(self, st: _Stream, n_tok: int):
         p = st.prev
         n = st.n
-        if p < WINDOW or p >= n:
+        if st.valid_run < WINDOW or p < WINDOW or p >= n:
             return None
         ctx = st.ctx
+        if int(ctx[p]) < 0 or int(ctx[p]) >= self.max_token_id:
+            return None
         if not np.array_equal(ctx[p - WINDOW:p], ctx[n - WINDOW:n]):
             return None
         back = min(MAX_BACK - WINDOW, p - WINDOW)
@@ -2393,17 +2482,28 @@ class RecallEngine:
         if back > 0:
             a = ctx[p - WINDOW - back:p - WINDOW][::-1]
             b = ctx[n - WINDOW - back:n - WINDOW][::-1]
-            mm = np.flatnonzero(a != b)
+            mm = np.flatnonzero((a != b) | (a < 0))
             ext = int(mm[0]) if mm.size else back
         L = WINDOW + ext
         if L < self.min_match:
             return None
         period = n - p
+        take = min(period, n_tok)
+        seg = ctx[p:p + take]
+        bad = np.flatnonzero((seg < 0) | (seg >= self.max_token_id))
+        if bad.size:
+            real = int(bad[0])
+            if real < min(self.min_n, n_tok):
+                return None
+            toks = seg[:real].copy()
+            if real < n_tok:
+                toks = np.concatenate((toks, np.full(n_tok - real, toks[-1], dtype=np.int64)))
+            return ("own", tier_of(L), L, toks, real)
         if period >= n_tok:
-            toks = ctx[p:p + n_tok].copy()
-        else:  # the copy runs into the stream's own tail: repeat with that period
+            toks = seg.copy()
+        else:  # the copy runs into the stream's own tail (all valid >= 0): repeat with that period
             toks = np.empty(n_tok, dtype=np.int64)
-            toks[:period] = ctx[p:n]
+            toks[:period] = seg
             for j in range(period, n_tok):
                 toks[j] = toks[j - period]
         return ("own", tier_of(L), L, toks, n_tok)
@@ -2427,7 +2527,7 @@ class RecallEngine:
         st = self._streams.get(rid)
         if st is None:
             return None
-        extra = np.asarray(extra_tokens, dtype=np.int64).ravel()
+        extra = _sanitize_ids(extra_tokens, self.max_token_id)
         n_tok = int(n or self.gamma)
         mm = self.suffix_min if min_match is None else max(OWN_SUFFIX_GRAM, int(min_match))
         if mm <= 0:
@@ -2441,7 +2541,7 @@ class RecallEngine:
         vtail = np.concatenate((base_tail, extra)) if extra.size else base_tail
         if vtail.size > MAX_BACK:
             vtail = vtail[-MAX_BACK:]
-        if vtail.size < mm:
+        if vtail.size < mm or int(vtail[-1]) < 0:
             return None
         if st.sfx is not None:
             hit = st.sfx.match_suffix(vtail, n_tok, self_end=-1, min_match=mm)
@@ -2470,7 +2570,7 @@ class RecallEngine:
         if rec.end_pos - rec.base_pos < WINDOW:
             return None
         self.lookups += 1
-        r = rec.lookup(st.ctx[max(0, st.n - MAX_BACK):st.n], MAX_BACK, h=st.h if st.n >= WINDOW else None)
+        r = rec.lookup(st.ctx[max(0, st.n - MAX_BACK):st.n], MAX_BACK, h=st.h if st.valid_run >= WINDOW else None)
         if r is None:
             return None
         p, L = r
@@ -2547,7 +2647,7 @@ class RecallEngine:
             out.append(own)
         rec = self.record
         if rec.end_pos - rec.base_pos >= WINDOW:
-            for p, L in rec.lookup_all(st.ctx[max(0, st.n - MAX_BACK):st.n], MAX_BACK, h=st.h):
+            for p, L in rec.lookup_all(st.ctx[max(0, st.n - MAX_BACK):st.n], MAX_BACK, h=st.h if st.valid_run >= WINDOW else None):
                 if WINDOW <= L < self.min_match:
                     continue
                 cont = rec.continuation(p, n_tok, min_n=min(self.min_n, n_tok))

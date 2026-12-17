@@ -29,7 +29,7 @@ from typing import Optional
 import numpy as np
 
 from . import tree as _tree
-from .core import ENV_NEW, _env
+from .core import ENV_NEW, MAX_TOKEN_ID, _env, _vocab_limit
 
 logger = logging.getLogger(__name__)
 
@@ -129,25 +129,49 @@ def build_plan(engine, reqs, gamma: int, paused: bool = False):
             if k < n_out:
                 engine.extend_stream(rid, out[k:])
             if not paused:
-                prop = _tree.propose(engine, rid, n=W - 1)
+                vlim = _vocab_limit(max_token_id=getattr(engine, "max_token_id", MAX_TOKEN_ID))
+                anchor = int(out[-1]) if n_out else int(origin[-1])
+                prop = _tree.propose(engine, rid, n=W - 1) if (0 <= anchor < vlim) else None
                 if prop is not None:
-                    cont = np.asarray(prop.tokens[:W - 1], dtype=np.int64).copy()
-                    real = int(min(prop.real, W - 1))
-                    # Multi-hop CPU propose_after when a primary match ends before filling the plan window
-                    if 0 < real < W - 1 and chain_enabled() and hasattr(engine, "propose_after"):
-                        ext = engine.propose_after(rid, cont[:real], n=(W - 1) - real)
-                        if ext is not None and ext.real > 0:
-                            take = min(int(ext.real), (W - 1) - real)
-                            cont[real:real + take] = ext.tokens[:take]
-                            real += take
-                            if real < W - 1:
-                                cont[real:] = cont[real - 1]
-                    plan[i, 0] = max(1, real)
-                    plan[i, 1] = L
-                    plan[i, 2] = int(out[-1]) if n_out else int(origin[-1])
-                    plan[i, 3:2 + W] = cont[:W - 1]
-                    flag = 1
-                    toks = plan[i, 2:].tolist()
+                    raw_cont = np.asarray(prop.tokens[:W - 1], dtype=np.int64).ravel()
+                    real = int(min(prop.real, raw_cont.size, W - 1))
+                    if real > 0:
+                        bad = np.flatnonzero((raw_cont[:real] < 0) | (raw_cont[:real] >= vlim))
+                        if bad.size:
+                            _counts["bad_token_clipped"] += 1
+                            if _counts["bad_token_clipped"] <= 3:
+                                logger.warning(
+                                    "xtier recall: clipped out-of-vocab proposal token at idx=%d (val=%d, vlim=%d)",
+                                    int(bad[0]), int(raw_cont[int(bad[0])]), vlim,
+                                )
+                            real = int(bad[0])
+                    if real > 0:
+                        cont = np.full(W - 1, int(raw_cont[real - 1]), dtype=np.int64)
+                        cont[:real] = raw_cont[:real]
+                        # Multi-hop CPU propose_after when a primary match ends before filling the plan window
+                        if real < W - 1 and chain_enabled() and hasattr(engine, "propose_after"):
+                            ext = engine.propose_after(rid, cont[:real], n=(W - 1) - real)
+                            if ext is not None and ext.real > 0:
+                                ext_arr = np.asarray(ext.tokens, dtype=np.int64).ravel()
+                                take = min(int(ext.real), ext_arr.size, (W - 1) - real)
+                                if take > 0:
+                                    ebad = np.flatnonzero((ext_arr[:take] < 0) | (ext_arr[:take] >= vlim))
+                                    if ebad.size:
+                                        _counts["bad_token_clipped"] += 1
+                                        take = int(ebad[0])
+                                if take > 0:
+                                    cont[real:real + take] = ext_arr[:take]
+                                    real += take
+                                    if real < W - 1:
+                                        cont[real:] = cont[real - 1]
+                        plan[i, 0] = real
+                        plan[i, 1] = L
+                        plan[i, 2] = anchor
+                        plan[i, 3:2 + W] = cont[:W - 1]
+                        flag = 1
+                        toks = plan[i, 2:].tolist()
+                    else:
+                        engine.feedback(rid, 0, used=False)
         entries.append((rid, flag, L, toks, real))
     return plan, entries
 
@@ -274,7 +298,14 @@ def _digest_from_dir(d: str):
         if name == "tokenizer.json":
             try:
                 js = json.loads(data)
-                vocab = len((js.get("model") or {}).get("vocab") or {}) + len(js.get("added_tokens") or [])
+                base_vocab = (js.get("model") or {}).get("vocab") or {}
+                added = js.get("added_tokens") or []
+                max_id = len(base_vocab) + len(added)
+                for a in added:
+                    if isinstance(a, dict) and isinstance(a.get("id"), int):
+                        if a["id"] + 1 > max_id:
+                            max_id = a["id"] + 1
+                vocab = max_id
             except ValueError:
                 pass
     return h.hexdigest(), vocab, found
@@ -306,7 +337,34 @@ def _identity() -> dict:
     }
 
 
-def _get_engine(gamma: int):
+def _model_vocab_size(worker=None) -> int:
+    for obj in (
+        worker,
+        getattr(worker, "target_worker", None),
+        getattr(worker, "model_runner", None),
+        getattr(getattr(worker, "target_worker", None), "model_runner", None),
+    ):
+        mc = getattr(obj, "model_config", None) if obj is not None else None
+        v = getattr(mc, "vocab_size", None) if mc is not None else None
+        if v is not None:
+            try:
+                vi = int(v)
+                if vi > 0:
+                    return min(vi, MAX_TOKEN_ID)
+            except (TypeError, ValueError):
+                pass
+    try:
+        from sglang.srt.runtime_context import get_model
+        mc = getattr(get_model(), "model_config", None)
+        v = getattr(mc, "vocab_size", None) if mc is not None else None
+        if v is not None and int(v) > 0:
+            return min(int(v), MAX_TOKEN_ID)
+    except Exception:
+        pass
+    return 0
+
+
+def _get_engine(gamma: int, worker=None):
     eng = _state["engine"]
     if eng is not None or _state["engine_failed"]:
         return eng
@@ -316,6 +374,12 @@ def _get_engine(gamma: int):
         eng = engine_from_env(max(1, int(gamma)), _identity())
         if eng is None:
             raise RuntimeError("Recall is not enabled in this process")
+        mv = _model_vocab_size(worker if worker is not None else _state.get("worker"))
+        if mv > 0:
+            eng.max_token_id = mv
+            eng.record.max_token_id = mv
+            if getattr(eng, "_qs", None) is not None:
+                eng._qs.max_token_id = mv
         _state["engine"] = eng
         st = eng.record.stats()
         logger.info(
@@ -329,7 +393,7 @@ def _get_engine(gamma: int):
     return _state["engine"]
 
 
-def _get_gpu_pool(device):
+def _get_gpu_pool(device, worker=None):
     pool = _state["gpu_pool"]
     if pool is not None or _state["gpu_pool_failed"] or not chain_enabled():
         return pool
@@ -339,7 +403,10 @@ def _get_gpu_pool(device):
             return None
         from .gpu_suffix import GpuSuffixPool
 
-        pool = GpuSuffixPool(device)
+        eng = _state.get("engine")
+        mv = _model_vocab_size(worker if worker is not None else _state.get("worker"))
+        vlim = mv if mv > 0 else _vocab_limit(max_token_id=getattr(eng, "max_token_id", MAX_TOKEN_ID))
+        pool = GpuSuffixPool(device, max_token_id=vlim)
         _state["gpu_pool"] = pool
         logger.info("xtier recall: GPU suffix pool ready (slots=%d, ~%.1f MiB)",
                     pool.max_slots, pool.max_slots * 0.95)
@@ -561,7 +628,7 @@ def _on_dspark_propose(worker, kw, out) -> None:
     si = kw.get("sampling_info")
     is_greedy = _is_all_greedy(si, True)
     mm = chain_min_match(greedy=is_greedy)
-    gpu_pool = _get_gpu_pool(dt.device) if (mm > 0 and chain_enabled()) else None
+    gpu_pool = _get_gpu_pool(dt.device, worker=worker) if (mm > 0 and chain_enabled()) else None
     any_gpu_chain = False
     if rank0 and gpu_pool is not None:
         any_gpu_chain = gpu_pool.sync_batch(batch.reqs)
@@ -716,7 +783,7 @@ def on_eagle_verify(worker, batch) -> bool:
         _counts["eagle_steps"] += 1
 
     mm = chain_min_match(greedy=is_greedy)
-    gpu_pool = _get_gpu_pool(draft_token.device) if (mm > 0 and chain_enabled()) else None
+    gpu_pool = _get_gpu_pool(draft_token.device, worker=worker) if (mm > 0 and chain_enabled()) else None
     any_gpu_chain = False
     if rank0 and gpu_pool is not None:
         any_gpu_chain = gpu_pool.sync_batch(reqs)
