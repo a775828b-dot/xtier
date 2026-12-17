@@ -10,8 +10,8 @@
 |---|---|---|---|
 | **Tier 0（静态与契约门禁）** | **~10 s**（无 GPU） | 每次提交 / 推 `main` | `repo_check`、`planner_check`、`console_check --fast`（成对采样覆盖全部卡片，替代 280 万笛卡尔积）、`check_sglang --strict`（改核心/平台/钩子时同步跑 `--emulate sm86`） |
 | **Tier 1（差异感知单层 GPU 单测）** | **1–3 min** | 每次推 `main` / 小改动 | 根据 `git diff --name-only <base>` 自动匹配受影响模块的单测与代表 preset（`glm53` NVFP4 / `ds41_1017` MXFP4 / `hy4flash` NVFP4 top-16 / 各模型 pack 单测） |
-| **Tier 2（代表模型快检，单次启动）** | **5–7 min / 模型** | 常规推送 `main` / 候选版本 | 仅改单个模型 pack 时跑该模型；改核心层时跑代表锚点模型（覆盖 NVFP4 + MXFP4 + SWA/DSA + EAGLE/DSpark + Engram）。每个模型**只启动一次**，串行跑完 5 项门禁：启动与零致命日志扫描 → 4 块 2 并发照抄 → 2×4096 PPL → bs=1/并发 decode 速度 → 64K 大海捞针 + 零显存分配重试 |
-| **Tier 3（全量发布清单，见下 §1–§5）** | **1.5–3 h** | 大版本发版 / 跟进 SGLang 主线 | **仅校验指定的主力模型**（当前：`ds41`、`glm53`、`inkling2`，执行前先确认清单）的 520K/950K 长上下文、15 分钟 `dsh`、`abuse_test`、`2^31` 回绕、`SM86` 真机/模拟、干净 checkout 演练；**其余模型**（`hy4flash`、`qwen38` 等）统一走 **Tier 2 快速校验通道** |
+| **Tier 2（代表模型快检，单次启动）** | **5–7 min / 模型** | 常规推送 `main` / 候选版本 | 仅改单个模型 pack 时跑该模型；改核心层时跑代表锚点模型（覆盖 NVFP4 + MXFP4 + SWA/DSA + EAGLE/DSpark + Engram）。每个模型**只启动一次**，串行跑完 6 项门禁：启动与零致命日志扫描 → 4 块 2 并发照抄 → 2×4096 PPL → bs=1/并发 decode 速度 → 64K 大海捞针 + 零显存分配重试 → 多模态 Recall 边界回归（`bench/multimodal_recall_test.py --quick`） |
+| **Tier 3（全量发布清单，见下 §1–§5）** | **1.5–3 h** | 大版本发版 / 跟进 SGLang 主线 | **仅校验指定的主力模型**（当前：`ds41`、`glm53`，执行前先确认清单；原 `inkling2` 已归档）的 520K/950K 长上下文、15 分钟 `dsh`、`abuse_test`、`2^31` 回绕、`SM86` 真机/模拟、干净 checkout 演练；**其余模型**（`hy4flash`、`qwen38` 等）统一走 **Tier 2 快速校验通道** |
 
 ```bash
 # 仅跑 Tier 0 + Tier 1（~1–3 min）
@@ -54,7 +54,7 @@ export CUDA_HOME=<venv>/lib/python3.12/site-packages/nvidia/cu13 PATH=$CUDA_HOME
 
 | 内容 | 命令（都在 `tests/` 下） |
 |---|---|
-| 不需要模型 | `fp4_decode_check` `fp8_decode_check` `fp8_encode_check` `qsa_decode_check` `qsa_fp4_check` `qsa_fp8_check` `qsa_prefill_check` `ds_sparse_mla_check` `ds_fp8_soft_check` `hc_mix_check` `ple_blocks_check` `swiglu_oai_check` `spec_truncate_check` `glm_indexer_torch_check` `draft_bf16_check` `draft_lmhead_fp8_check` `ds_mxfp8_rows_check` `fp8_weights_check` `elastic_check` `elastic_need_check` `elastic_release_check` `elastic_chunk_check` `elastic_critical_check` `tables_check` `table_lookup_check` `ds_wo_a_check` `ds_w8a16_check` `direct_load_check` `pool_wrap_check` `prefill_errors_check` `startup_checks_check` `hy4_flash_check` `sm89_block_fp8_check` |
+| 不需要模型 | `fp4_decode_check` `fp8_decode_check` `fp8_encode_check` `qsa_decode_check` `qsa_fp4_check` `qsa_fp8_check` `qsa_prefill_check` `ds_sparse_mla_check` `ds_fp8_soft_check` `hc_mix_check` `ple_blocks_check` `swiglu_oai_check` `spec_truncate_check` `glm_indexer_torch_check` `draft_bf16_check` `draft_lmhead_fp8_check` `ds_mxfp8_rows_check` `fp8_weights_check` `elastic_check` `elastic_need_check` `elastic_release_check` `elastic_chunk_check` `elastic_critical_check` `tables_check` `table_lookup_check` `ds_wo_a_check` `ds_w8a16_check` `direct_load_check` `pool_wrap_check` `prefill_errors_check` `startup_checks_check` `hy4_flash_check` `sm89_block_fp8_check` `recall_universal_check`（含多模态 62-bit `pad_value` CPU/GPU 越界防护） |
 | 主力模型（`--preset hy4flash`、`ds41_1017`、`qwen38`，另按需带 `glm53`） | `formats_check`；`mailbox_check --threads N`；`cache_check --threads N --slots 64`；`hybrid_prefill_check --threads N --slots 64 --lengths 100,500,1000`；`resident_prefill_check`；`miss_gpu_check --threads N`；DeepSeek 另跑 `prefill_fp4_retry_check`（SM120 的 FP4 prefill 失败后重跑）、`prefill_cpu_share_check --threads N`（CPU 分担 prefill） |
 | CPU 模拟多卡 | `tp_check --preset glm53 --tp 2` |
 | 冷专家（往支持 O_DIRECT 的 NVMe 目录写测试数据） | `python tests/cold_check.py --lib-dir build/engine --trace TRACE --x 0.1 0.2 0.3 --store DIR1 DIR2`；`python tests/cold_punch_check.py DIR`（再用 `XTIER_COLD_UNITS=3 python tests/cold_punch_check.py DIR` 跑一次）；`python tests/cold_sole_copy_check.py DIR`；`python tests/cold_passes_check.py DIR1 DIR2`；`python tests/cold_prefill_check.py --store DIR1 DIR2 --x 0.3 --lengths 1024,3000,8192` |
@@ -66,7 +66,7 @@ CPU 引擎改了的话，再用线程检查（TSan）和内存检查（ASan、UB
 
 ## 3. 整模型回归（Tier 3：指定主力模型）
 
-Tier 3 全量回归覆盖**指定的主力模型**（不再按最新模型自动滚动替换；当前指定清单：**`ds41`（DeepSeek-V4.1-Flash-1017）**、**`glm53`（GLM-5.3-Flash）**、**`inkling2`（Inkling-2）**），**发大版本或升级 SGLang 执行 Tier 3 前须先确认本次主力模型清单**。其余模型（如 `hy4flash`、`qwen38` 等）发版前统一走 Tier 2 快速通道（`python tools/fast_verify.py --tier 2 --models fast-track`），不再逐项跑满全量清单。
+Tier 3 全量回归覆盖**指定的主力模型**（不再按最新模型自动滚动替换；当前指定清单：**`ds41`（DeepSeek-V4.1-Flash-1214）**、**`glm53`（GLM-5.3-Flash）**；原 `inkling2` 已归档），**发大版本或升级 SGLang 执行 Tier 3 前须先确认本次主力模型清单**。其余模型（如 `hy4flash`、`qwen38` 等）发版前统一走 Tier 2 快速通道（`python tools/fast_verify.py --tier 2 --models fast-track`），不再逐项跑满全量清单。
 
 以下 3 个主力模型都用启动台默认配置，每项都要通过：
 
@@ -78,6 +78,7 @@ Tier 3 全量回归覆盖**指定的主力模型**（不再按最新模型自动
 | 真实使用 | dsh 连续 15 分钟（填上下文、召回、写代码） | 请求全部成功，召回正确 |
 | 换槽序号回绕 | `XTIER_DEBUG_SEQ_START=2147478648` 起服务，再跑一次照抄（DeepSeek 还要测 `4294962296`） | 0 错，日志没有 GPU 错误 |
 | 异常客户端 | `bench/abuse_test.py --port P --model M --out F`：中途断开、超长、坏参数、并发，约 5 分钟 | 全部通过，之后照抄 0 错 |
+| 多模态 Recall 回归 | `bench/multimodal_recall_test.py --port P --model M --out F`：图片边界精确触发、三图采样、图尾边界、三轮多模态、图文并发 + 恢复探活 | 6/6 全过，0 断连/0 越界，日志无致命错误 |
 | 日志 | `grep -E "Traceback\|OutOfMemory\|FATAL\|Scheduler hit\|does not know"` | 没有 |
 
 改了冷专家的话，还要在 GLM（NVFP4）上跑开 / 关冷专家的 PPL：DeepSeek 是 MXFP4，全局缩放都是 1，会掩盖缩放类错误。

@@ -12,11 +12,13 @@ implements a 3-tier verification pyramid:
   Tier 2 (~5-7 min / model, single boot per model):
     Boots a minimal representative model set (1 model for single-pack edits, 2-3 anchor models
     covering NVFP4 + MXFP4 + SWA/DSA + EAGLE/DSpark + Engram when core changes, or --models),
-    and runs a compact 4-gate live probe per boot:
+    and runs a compact 6-gate live probe per boot:
       (1) Boot & fatal-log scan (Traceback / OutOfMemory / FATAL / Scheduler hit / does not know)
       (2) Fast verbatim copy (4 chunks, conc=2)
       (3) Fast PPL (2 segments x 4096 tokens)
-      (4) Warm decode throughput (bs=1 + bs=2/4) + 64K needle retrieval + 0 OOM retries.
+      (4) Warm decode throughput (bs=1 + bs=2/4)
+      (5) 64K needle retrieval + 0 OOM retries
+      (6) Multimodal + Universal Recall regression (bench/multimodal_recall_test.py --quick).
 
 Tier 3 (full 520K/950K, 15-min dsh, abuse_test, 2^31 wrap, SM86 sim, clean checkout rehearsal)
 remains in docs/release-checklist.md for major releases and SGLang upgrades.
@@ -47,7 +49,7 @@ FATAL_LOG_RE = re.compile(r'Traceback|OutOfMemoryError|CUDA out of memory|FATAL|
 
 # Tier 3 full release checklist covers user-designated flagship models (always confirm the model
 # list with the user before running Tier 3); remaining models use Tier 2 (`--models fast-track`).
-TIER3_MODELS = ('ds41', 'glm53', 'inkling2')
+TIER3_MODELS = ('ds41', 'glm53')
 FAST_TRACK_MODELS = ('hy4flash', 'qwen38')
 
 # Model metadata for Tier 2 compact live probes (mapped by xtier/console model id).
@@ -57,30 +59,35 @@ MODEL_META = {
         'copy_args': ['--reasoning-effort', 'low', '--temperature', '0.01'],
         'chat_kwargs': {'reasoning_effort': 'low'},
         'conc': 2,
+        'vision': True,
     },
     'hy4flash': {
         'tokenizer': '/data/fast/nvme1/models/huggingface/atakans/Hy4-flash-NVFP4',
         'copy_args': ['--reasoning-effort', 'no_think'],
         'chat_kwargs': {'reasoning_effort': 'no_think'},
         'conc': 4,
+        'vision': True,
     },
     'glm53': {
         'tokenizer': '/data/fast/nvme1/models/huggingface/LibertAIDAI/GLM-5.3-Flash-NVFP4',
         'copy_args': [],
         'chat_kwargs': {'enable_thinking': False},
         'conc': 2,
+        'vision': True,
     },
     'ds41': {
         'tokenizer': '/data/fast/nvme1/models/deepseek-ai/DeepSeek-V4.1-Flash-1017',
         'copy_args': [],
         'chat_kwargs': {'enable_thinking': False},
         'conc': 4,
+        'vision': True,
     },
     'qwen38': {
         'tokenizer': '/data/fast/nvme1/models/huggingface/lovedheart/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4',
         'copy_args': ['--ignore-first-indent'],
         'chat_kwargs': {'enable_thinking': False},
         'conc': 2,
+        'vision': True,
     },
 }
 
@@ -269,7 +276,7 @@ def select_tier2_models(scopes, explicit_models):
         models.append('ds41')
     if 'qwen38' in sc:
         models.append('qwen38')
-    if 'core' in sc:
+    if 'core' in sc or 'speculative' in sc:
         # Minimal anchor pair covering NVFP4+EAGLE+FP8 (glm53) and MXFP4+DSpark+Engram (ds41),
         # plus any newly touched model already appended above.
         for anchor in ('glm53', 'ds41'):
@@ -365,7 +372,7 @@ def run_live_model(mid, port_override, dry_run=False):
             raise TimeoutError(f'{mid} did not become ready within 900 s')
         boot_s = time.perf_counter() - t0
         res['boot_s'] = round(boot_s, 1)
-        print(f'  [1/5] READY in {boot_s:.1f}s', flush=True)
+        print(f'  [1/6] READY in {boot_s:.1f}s', flush=True)
 
         # 2. Fast Copy (4 chunks, conc=2)
         flush_cache(port)
@@ -384,7 +391,7 @@ def run_live_model(mid, port_override, dry_run=False):
         rc_c = subprocess.run(copy_cmd, cwd=ROOT, capture_output=True, text=True)
         copy_line = (rc_c.stdout.strip().splitlines() or [''])[-1]
         res['copy'] = copy_line
-        print(f'  [2/5] Copy (4x conc=2): rc={rc_c.returncode} | {copy_line}', flush=True)
+        print(f'  [2/6] Copy (4x conc=2): rc={rc_c.returncode} | {copy_line}', flush=True)
 
         # 3. Fast PPL (2 segments x 4096)
         flush_cache(port)
@@ -398,7 +405,7 @@ def run_live_model(mid, port_override, dry_run=False):
         summary_lines = [ln for ln in rc_p.stdout.splitlines() if 'SUMMARY' in ln]
         ppl_summary = summary_lines[-1] if summary_lines else ''
         res['ppl'] = ppl_summary
-        print(f'  [3/5] PPL (2x4096): rc={rc_p.returncode} | {ppl_summary}', flush=True)
+        print(f'  [3/6] PPL (2x4096): rc={rc_p.returncode} | {ppl_summary}', flush=True)
         if rc_p.returncode != 0:
             raise RuntimeError(f'ppl_eval failed: {rc_p.stderr[-400:]}')
 
@@ -431,7 +438,7 @@ def run_live_model(mid, port_override, dry_run=False):
         bsn_tps = sum(x[0] for x in rs) / wall
         res['bs1_tps'] = round(bs1_tps, 1)
         res[f'bs{conc}_tps'] = round(bsn_tps, 1)
-        print(f'  [4/5] Decode: bs=1 {bs1_tps:.1f} tok/s | bs={conc} {bsn_tps:.1f} tok/s agg', flush=True)
+        print(f'  [4/6] Decode: bs=1 {bs1_tps:.1f} tok/s | bs={conc} {bsn_tps:.1f} tok/s agg', flush=True)
 
         # 5. 64K Needle retrieval + prefill throughput
         flush_cache(port)
@@ -451,7 +458,30 @@ def run_live_model(mid, port_override, dry_run=False):
         npass = '8472915' in nans
         ntps = nu['prompt_tokens'] / ndt
         res['needle_64k'] = {'prompt_tokens': nu['prompt_tokens'], 'tps': round(ntps, 0), 'pass': npass, 'ans': nans[:60]}
-        print(f'  [5/5] 64K Needle: {nu["prompt_tokens"]} tok in {ndt:.1f}s ({ntps:.0f} tok/s) pass={npass} ans={nans[:40]!r}', flush=True)
+        print(f'  [5/6] 64K Needle: {nu["prompt_tokens"]} tok in {ndt:.1f}s ({ntps:.0f} tok/s) pass={npass} ans={nans[:40]!r}', flush=True)
+
+        # 6. Multimodal + Universal Recall boundary regression (vision-capable models)
+        if meta.get('vision', False):
+            flush_cache(port)
+            mm_out = tmpdir / 'mm_recall.json'
+            mm_cmd = [
+                sys.executable, 'bench/multimodal_recall_test.py',
+                '--port', str(port), '--model', m['served'],
+                '--quick', '--out', str(mm_out),
+            ]
+            if 'reasoning_effort' in meta['chat_kwargs']:
+                mm_cmd += ['--reasoning-effort', meta['chat_kwargs']['reasoning_effort']]
+            rc_mm = subprocess.run(mm_cmd, cwd=ROOT, capture_output=True, text=True)
+            mm_line = (rc_mm.stdout.strip().splitlines() or [''])[-1]
+            mm_ok = rc_mm.returncode == 0
+            res['mm_recall'] = mm_line
+            print(f'  [6/6] Multimodal Recall: rc={rc_mm.returncode} | {mm_line}', flush=True)
+            if not mm_ok and rc_mm.stderr.strip():
+                print(f'  [6/6] STDERR: {rc_mm.stderr.strip()[-300:]}', flush=True)
+        else:
+            mm_ok = True
+            res['mm_recall'] = 'SKIP (text-only)'
+            print('  [6/6] Multimodal Recall: SKIP (text-only)', flush=True)
 
         # Log audit
         log_f.flush()
@@ -461,7 +491,7 @@ def run_live_model(mid, port_override, dry_run=False):
         res['fatal_lines'] = len(fatals)
         res['allocator_retries'] = retries
         res['total_s'] = round(time.perf_counter() - t_all, 1)
-        ok = npass and len(fatals) == 0 and retries == 0 and rc_c.returncode == 0
+        ok = npass and mm_ok and len(fatals) == 0 and retries == 0 and rc_c.returncode == 0
         res['status'] = 'PASS' if ok else 'FAIL'
         print(f'  >>> live:{mid} {res["status"]} in {res["total_s"]}s (fatals={len(fatals)}, alloc_retries={retries})', flush=True)
         if fatals:

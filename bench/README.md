@@ -11,3 +11,5 @@ decode, requests to refuse, three at once), each group followed by a small reque
 `interleave_probe.py`: what a cold long prompt does to a request that is decoding beside it (its speed and longest wait
 while the prompt is read, the prompt's time to its first token): the measure behind the console's
 `--prefill-decode-interval` settings.
+
+`multimodal_recall_test.py`: live multimodal + Universal Recall regression suite (greedy exact image-boundary trigger, multi-image sampled verification, prompt ending on image placeholders, 3-turn multimodal dialogue, concurrent multimodal + text batching, and post-test health probe); catches 62-bit multimodal `pad_value` out-of-vocab leaks in CPU/GPU Recall paths.
