@@ -38,6 +38,10 @@ FlashInfer 的内核在加载权重之前编译，好过在第一个请求里现
 
 环境里设了 `http_proxy`：服务发给自己的请求和本机的 curl 都走了代理。启动服务和发请求之前 `export no_proxy=127.0.0.1,localhost`。
 
+### 流式推理刚发出就断开 / 空回复，或日志出现 `min_p is not supported with DSPARK speculative decoding`
+
+SGLang 的 DSPARK 投机解码不支持 `min_p > 0`（`min_p=0` 正常）。部分客户端预设默认会携带 `min_p`（例如 `0.05`），服务端会先返回 `HTTP 200`，再在 SSE 首帧里返回错误并立刻发 `[DONE]`；不解析 SSE `error` 字段的客户端会直接表现为连接断开或空输出。在客户端将 `min_p` 设为 `0` 或关闭即可。
+
 ## 内存和显存
 
 ### 日志有 `mem_guard: MemAvailable ... killing process group`

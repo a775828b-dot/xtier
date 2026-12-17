@@ -27,7 +27,7 @@ mkdir -p $DATA/src $DATA/models
 python3.12 -m venv $DATA/xtier-env
 P=$DATA/xtier-env/bin/python
 $P -m pip install -U pip wheel setuptools cmake ninja setuptools-scm setuptools-rust
-$P -m pip install torch==2.14.1 torchvision==0.29.1 torchaudio==2.11.0 torchcodec==0.17.0 \
+$P -m pip install torch==2.15.0 torchvision==0.29.2 torchaudio==2.11.1 torchcodec==0.17.0 \
   --index-url https://download.pytorch.org/whl/cu130
 
 # SGLang's kernel builds link libcudart; torch's CUDA wheels only have libcudart.so.13
@@ -39,9 +39,9 @@ ln -s lib $CU/lib64
 ## 2. XTier and the tested SGLang
 
 ```bash
-git clone -b v0.1.16 https://github.com/a775828b-dot/xtier $DATA/src/xtier
+git clone -b v0.2.1 https://github.com/a775828b-dot/xtier $DATA/src/xtier
 git clone https://github.com/sgl-project/sglang $DATA/src/sglang
-git -C $DATA/src/sglang checkout 58859cd81a
+git -C $DATA/src/sglang checkout 22cc4c02cb
 
 SGLANG_BUILD_RUST_EXTS=none $P -m pip install --no-build-isolation \
   -c $DATA/src/xtier/constraints.txt -e $DATA/src/sglang/python
