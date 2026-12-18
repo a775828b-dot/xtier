@@ -57,13 +57,9 @@ if [ "${DSPARK:-0}" = 1 ]; then
   export SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING=${SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING:-1}
   SPEC=(--speculative-draft-model-path $P/draft --speculative-algorithm DSPARK --speculative-dspark-block-size 5
         --speculative-num-draft-tokens 6 --speculative-dspark-sps-table-path "${SPS_TABLE:-$(cd "$(dirname "$0")" && pwd)/sps-table.json}")
-  # compact packs the tokens it verifies and pads them to the width of a captured graph (6 rows a request). SGLang's
-  # --speculative-dspark-align-verify-tokens-to-graph-tier fills that width with real draft tokens: the padded rows
-  # are computed anyway. Without it the planner verified fewer tokens than the tier it paid for: four requests at a
-  # time 237-245 tok/s, with it 251-254; two 186-190 and 191-197 (2026-11-12)
-  if [ "$SGLANG_RAGGED_VERIFY_MODE" = compact ]; then
-    SPEC+=(--speculative-dspark-align-verify-tokens-to-graph-tier)
-  fi
+  # Since v0.2.1 padded compact verify rows skip all 40 layers of CPU/GPU MoE via active_flags; omitting
+  # --speculative-dspark-align-verify-tokens-to-graph-tier avoids inflating low-confidence prose tails into
+  # random cold CPU experts (+3.7% c=1, +4.7-8.4% mixed_c4, +4.1% prose_c4 in ABBA with monotone sps-table).
 fi
 CONTEXT=${CONTEXT:-524288}
 KV_POOL=${KV_POOL:-$CONTEXT}
