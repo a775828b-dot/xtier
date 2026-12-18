@@ -218,6 +218,7 @@ def select_tier1_tests(scopes):
         add('recall_universal_check', [py, 'tests/recall_universal_check.py'])
     if 'speculative' in sc:
         add('spec_truncate_check', [py, 'tests/spec_truncate_check.py'])
+        add('dspark_truncate_compact_check', [py, 'tests/dspark_truncate_compact_check.py'])
         add('spec_online_grammar_check', [py, 'tests/spec_online_grammar_check.py'])
     if 'ds41' in sc:
         add('ds_sparse_mla_check', [py, 'tests/ds_sparse_mla_check.py'])

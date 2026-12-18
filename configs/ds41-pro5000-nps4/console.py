@@ -50,8 +50,8 @@ MODEL = {
     # README agent speed (production's agent_bench, two rounds, 2026-11-24: these defaults, compact verification,
     # context Recall on, expert calls of up to 24 tokens): decode of the long responses (>= 300 tokens),
     # cold prefill of the 64K / 500K sessions (mean of the rounds; both 500K rounds exceed 9,000 tok/s)
-    'bench': {'kind': 'agent', 'dec': '182.3', 'pre': '7966 / 9204 (64K单块 9573)',
-              'title': 'DeepSeek V4.1 Flash 1214 单会话 1M 实测（v0.2.1 / SGLang 22cc4c02cb）：5 域单发 131.3 tok/s（24.2 ms/步，散文 21.9 ms / JSON 206.1 tok/s），agent_bench 101 请求 decode 182.3 tok/s（25.5 ms/步，384K/500K 243.5 / 222.8 tok/s），950K 单会话 109.9 tok/s（27.7 ms/步，+49.5%）'},
+    'bench': {'kind': 'agent', 'dec': '184.0', 'pre': '7909 / 9891 (64K单块 9573)',
+              'title': 'DeepSeek V4.1 Flash 1214 单会话 1M 实测（v0.2.3 / SGLang 22cc4c02cb）：5 域单发 138.2 tok/s（R2 139.6 / JSON 217.7 tok/s），decode_speed c=2/c=4 207.6 / 227.2 tok/s，agent_bench 101 请求 decode 184.0 tok/s（中位 251.2，500K 239.4 tok/s，复用 TTFT 1.36 s），950K 单会话 110.7 tok/s（25.67 ms/步）'},
     'options': _common() + [
         # compact since 2026-11-12, with 4 running requests: a step's time goes by the rows verified in all (a tier of
         # 6 rows each), so with several requests it pays to verify fewer tokens a request
