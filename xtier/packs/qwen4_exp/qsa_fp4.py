@@ -213,10 +213,11 @@ def forward_extend(original, self, q, k, v, layer, forward_batch, *args, **kwarg
         return original(self, q, k, v, layer, forward_batch, *args, **kwargs)
 
 
-def pack_qsa_prefill_kv(original, *, k, v, req_to_token, req_indices, cu_k, total_k, max_k, output_dtype=None):
-    if not _active:
+def pack_qsa_prefill_kv(original, *, k, v, req_to_token, req_indices, cu_k, total_k, max_k, output_dtype=None,
+                        k_scales=None, v_scales=None, **kwargs):
+    if not _active or k_scales is not None:
         return original(k=k, v=v, req_to_token=req_to_token, req_indices=req_indices, cu_k=cu_k, total_k=total_k,
-                        max_k=max_k, output_dtype=output_dtype)
+                        max_k=max_k, output_dtype=output_dtype, k_scales=k_scales, v_scales=v_scales, **kwargs)
     return pack(_active[-1], req_to_token, req_indices, cu_k, total_k, max_k, output_dtype or torch.bfloat16)
 
 
@@ -239,10 +240,10 @@ def paged_prefill(original, q, k_cache, v_cache, slot_table, indices, cu_q, kv_l
 
 
 def extraction(original, k, v, req_to_token, req_indices, indices, seq_lens, cu_k, out_k, out_v, batch, topk,
-               zero_fill_cols=0):
-    if not _active:
+               zero_fill_cols=0, k_scales=None, v_scales=None, **kwargs):
+    if not _active or k_scales is not None:
         return original(k, v, req_to_token, req_indices, indices, seq_lens, cu_k, out_k, out_v, batch, topk,
-                        zero_fill_cols=zero_fill_cols)
+                        zero_fill_cols=zero_fill_cols, k_scales=k_scales, v_scales=v_scales, **kwargs)
     gather(_active[-1], req_to_token, req_indices, indices, seq_lens, cu_k, out_k, out_v, batch, topk, zero_fill_cols)
 
 

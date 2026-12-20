@@ -149,15 +149,18 @@ def _check_rows(self, param, loaded_weight):
                          f'{self._xtier_rows.rows}')
 
 
-def _init(original, self, num_embeddings, dim, layer_id, column_bounds, *args, mxfp4=False, **kwargs):
+def _init(original, self, num_embeddings, dim, layer_id, column_bounds, *args, mxfp4=False,
+          weight_dtype=torch.float8_e4m3fn, **kwargs):
     from sglang.srt.arg_groups import engram_config   # its EngramLookup, not this module's
     from sglang.srt.layers.engram import resolve_engram_config, shard_range
     from sglang.srt.runtime_context import get_parallel
 
     if dim != ROW_BYTES:
         raise ValueError(f'xtier: Engram rows on NVMe hold {ROW_BYTES} FP8 values, not {dim}')
-    if mxfp4:   # quantization_config.engram_embed_quant = 'mxfp4' (SGLang reads such tables since 27bc1a0)
+    if mxfp4 or weight_dtype == torch.uint8:   # quantization_config.engram_embed_quant = 'mxfp4'
         raise ValueError('xtier: Engram rows on NVMe hold FP8 rows; this checkpoint stores its Engram tables in MXFP4')
+    if weight_dtype != torch.float8_e4m3fn:
+        raise ValueError(f'xtier: Engram rows on NVMe hold FP8 rows, not {weight_dtype}')
     torch.nn.Module.__init__(self)
     self.dim = dim
     self.mxfp4, self.row_bytes = False, dim   # the FP8 table: a byte a value
