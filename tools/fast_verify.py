@@ -20,7 +20,7 @@ implements a 3-tier verification pyramid:
       (5) 64K needle retrieval + 0 OOM retries
       (6) Multimodal + Universal Recall regression (bench/multimodal_recall_test.py --quick).
 
-Tier 3 (full 520K/950K, 15-min dsh, abuse_test, 2^31 wrap, SM86 sim, clean checkout rehearsal)
+Tier 3 (full 520K/950K, 10-min real_agent_gate, abuse_test, 2^31 wrap, SM86 sim, clean checkout rehearsal)
 remains in docs/release-checklist.md for major releases and SGLang upgrades.
 
 Examples:
@@ -328,7 +328,7 @@ def flush_cache(port):
         resp.read()
 
 
-def run_live_model(mid, port_override, dry_run=False):
+def run_live_model(mid, port_override, dry_run=False, real_agent=False):
     from xtier.console import core
 
     if mid not in MODEL_META:
@@ -348,7 +348,7 @@ def run_live_model(mid, port_override, dry_run=False):
     defaults = console.defaults(mid)
     env_add, argv = console.build(mid, defaults)
     if dry_run:
-        print(f'  [DRY-RUN] live:{mid} port={port} argv={" ".join(argv)} env_keys={sorted(env_add)}', flush=True)
+        print(f'  [DRY-RUN] live:{mid} port={port} real_agent={real_agent} argv={" ".join(argv)} env_keys={sorted(env_add)}', flush=True)
         return {'model': mid, 'status': 'dry-run'}
 
     env = cuda_env()
@@ -491,6 +491,34 @@ def run_live_model(mid, port_override, dry_run=False):
             res['mm_recall'] = 'SKIP (text-only)'
             print('  [6/6] Multimodal Recall: SKIP (text-only)', flush=True)
 
+        # 7. Optional quick real coding-agent gate (--real-agent, ~2-3 min)
+        ra_ok = True
+        if real_agent:
+            flush_cache(port)
+            log_f.flush()
+            ra_out = tmpdir / 'real_agent_gate.json'
+            ra_cmd = [
+                sys.executable, 'bench/real_agent_gate.py',
+                '--port', str(port), '--model', m['served'],
+                '--engine', 'xtier', '--quick',
+                '--log-file', str(log_path), '--out', str(ra_out),
+            ]
+            if not meta.get('vision', False):
+                ra_cmd.append('--no-images')
+            if 'reasoning_effort' in meta['chat_kwargs']:
+                ra_cmd += ['--reasoning-effort', meta['chat_kwargs']['reasoning_effort']]
+            if 'enable_thinking' in meta['chat_kwargs']:
+                ra_cmd += ['--enable-thinking', 'true' if meta['chat_kwargs']['enable_thinking'] else 'false']
+            if mid != 'ds41':
+                ra_cmd += ['--max-mid-ttft', '0']
+            rc_ra = subprocess.run(ra_cmd, cwd=ROOT, capture_output=True, text=True)
+            ra_line = (rc_ra.stdout.strip().splitlines() or [''])[-1]
+            ra_ok = rc_ra.returncode == 0
+            res['real_agent_gate'] = ra_line
+            print(f'  [7/7] Real Agent Gate (--quick): rc={rc_ra.returncode} | {ra_line}', flush=True)
+            if not ra_ok and rc_ra.stderr.strip():
+                print(f'  [7/7] STDERR: {rc_ra.stderr.strip()[-300:]}', flush=True)
+
         # Log audit
         log_f.flush()
         log_txt = log_path.read_text(errors='replace')
@@ -499,7 +527,7 @@ def run_live_model(mid, port_override, dry_run=False):
         res['fatal_lines'] = len(fatals)
         res['allocator_retries'] = retries
         res['total_s'] = round(time.perf_counter() - t_all, 1)
-        ok = npass and mm_ok and len(fatals) == 0 and retries == 0 and rc_c.returncode == 0
+        ok = npass and mm_ok and ra_ok and len(fatals) == 0 and retries == 0 and rc_c.returncode == 0
         res['status'] = 'PASS' if ok else 'FAIL'
         print(f'  >>> live:{mid} {res["status"]} in {res["total_s"]}s (fatals={len(fatals)}, alloc_retries={retries})', flush=True)
         if fatals:
@@ -525,6 +553,7 @@ def main():
     ap.add_argument('--models', default='', help='Comma-separated Tier 2 models or aliases: tier3, fast-track, all (e.g. hy4flash,glm53)')
     ap.add_argument('--port', type=int, default=0, help='Optional fixed port for Tier 2 servers')
     ap.add_argument('--out', default='', help='Optional JSON summary output path')
+    ap.add_argument('--real-agent', action='store_true', help='Also run bench/real_agent_gate.py --quick as Tier 2 gate [7/7]')
     ap.add_argument('--dry-run', action='store_true', help='Print verification plan without executing')
     args = ap.parse_args()
 
@@ -578,7 +607,7 @@ def main():
         models = select_tier2_models(scopes, args.models)
         print(f'\n--- Tier 2: Representative Live E2E Gate (models={models}) ---', flush=True)
         for mid in models:
-            r = run_live_model(mid, args.port or None, dry_run=args.dry_run)
+            r = run_live_model(mid, args.port or None, dry_run=args.dry_run, real_agent=args.real_agent)
             report['tier2'].append(r)
             if r['status'] == 'FAIL':
                 any_fail = True

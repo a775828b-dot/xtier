@@ -10,8 +10,8 @@
 |---|---|---|---|
 | **Tier 0（静态与契约门禁）** | **~10 s**（无 GPU） | 每次提交 / 推 `main` | `repo_check`、`planner_check`、`console_check --fast`（成对采样覆盖全部卡片，替代 280 万笛卡尔积）、`check_sglang --strict`（改核心/平台/钩子时同步跑 `--emulate sm86`） |
 | **Tier 1（差异感知单层 GPU 单测）** | **1–3 min** | 每次推 `main` / 小改动 | 根据 `git diff --name-only <base>` 自动匹配受影响模块的单测与代表 preset（`glm53` NVFP4 / `ds41_1017` MXFP4 / `hy4flash` NVFP4 top-16 / 各模型 pack 单测） |
-| **Tier 2（代表模型快检，单次启动）** | **5–7 min / 模型** | 常规推送 `main` / 候选版本 | 仅改单个模型 pack 时跑该模型；改核心层时跑代表锚点模型（覆盖 NVFP4 + MXFP4 + SWA/DSA + EAGLE/DSpark + Engram）。每个模型**只启动一次**，串行跑完 6 项门禁：启动与零致命日志扫描 → 4 块 2 并发照抄 → 2×4096 PPL → bs=1/并发 decode 速度 → 64K 大海捞针 + 零显存分配重试 → 多模态 Recall 边界回归（`bench/multimodal_recall_test.py --quick`） |
-| **Tier 3（全量发布清单，见下 §1–§5）** | **1.5–3 h** | 大版本发版 / 跟进 SGLang 主线 | **仅校验指定的主力模型**（当前：`ds41`、`glm53`，执行前先确认清单；原 `inkling2` 已归档）的 520K/950K 长上下文、15 分钟 `dsh`、`abuse_test`、`2^31` 回绕、`SM86` 真机/模拟、干净 checkout 演练；**其余模型**（`hy4flash`、`qwen38` 等）统一走 **Tier 2 快速校验通道** |
+| **Tier 2（代表模型快检，单次启动）** | **5–7 min / 模型** | 常规推送 `main` / 候选版本 | 仅改单个模型 pack 时跑该模型；改核心层时跑代表锚点模型（覆盖 NVFP4 + MXFP4 + SWA/DSA + EAGLE/DSpark + Engram）。每个模型**只启动一次**，串行跑完 6 项门禁：启动与零致命日志扫描 → 4 块 2 并发照抄 → 2×4096 PPL → bs=1/并发 decode 速度 → 64K 大海捞针 + 零显存分配重试 → 多模态 Recall 边界回归（`bench/multimodal_recall_test.py --quick`）；改动预填/弹性槽/KV/投机时可追加 `--real-agent` 跑 2–3 分钟快速真实代理回归（`bench/real_agent_gate.py --quick`） |
+| **Tier 3（全量发布清单，见下 §1–§5）** | **1.5–3 h** | 大版本发版 / 跟进 SGLang 主线 | **仅校验指定的主力模型**（当前：`ds41`、`glm53`，执行前先确认清单；原 `inkling2` 已归档）的 520K/950K 长上下文、**10 分钟自动化真实代理任务门禁（`bench/real_agent_gate.py`）**、`abuse_test`、`2^31` 回绕、`SM86` 真机/模拟、干净 checkout 演练；**其余模型**（`hy4flash`、`qwen38` 等）统一走 **Tier 2 快速校验通道** |
 
 ```bash
 # 仅跑 Tier 0 + Tier 1（~1–3 min）
@@ -75,7 +75,7 @@ Tier 3 全量回归覆盖**指定的主力模型**（不再按最新模型自动
 | 照抄，单路和两路 | `bench/copy_test.py --port P --model M --chunks 8 --concurrency 1`（再跑 `2`，DeepSeek 再跑 `4`；Qwen 加 `--ignore-first-indent`） | 0 错。温度 0 偶尔翻 1 个 token（[原因](faq.md#温度-0两次输出不完全一样)），有错要重复多次，和上个版本比出错率 |
 | 精度 | `bench/ppl_eval.py --port P --tokenizer T --segments 6 --tokens 4096` | NLL 和上个版本的差在两次启动之间的波动内（约 0.01） |
 | 长上下文 | `bench/context_speed.py --port P --model M --tokenizer T --contexts 65536,65536,520000 --output 1024` | 不 OOM，速度和上个版本接近 |
-| 真实使用 | dsh 连续 15 分钟（填上下文、召回、写代码） | 请求全部成功，召回正确 |
+| 10 分钟真实代理任务门禁 | `bash tools/low_cpu.sh python bench/real_agent_gate.py --port P --model M --engine xtier --duration 600 --log-file LOG --out F`（含 `64K+` 冷启、小/中/大三档工具回传、中途 2 图多模态 + 后续纯文本追问、长代码改写耐力；纯文本模型加 `--no-images`） | 机器自动判绿（退出码 `0`）：`0` 请求错/`0` 致命日志；增量前缀命中率 `>= 95%`；**中途插图后纯文本前缀保留 `>= 90%`**（不触发整段重算）；`640–2,048 tok` 增量 P90 TTFT `<= 2.5 s`；`< 2,048 tok` 弹性槽释放占比 `<= 25%`；视觉模型日志 `0` 条 Rust 图像回退 PIL 警告 |
 | 换槽序号回绕 | `XTIER_DEBUG_SEQ_START=2147478648` 起服务，再跑一次照抄（DeepSeek 还要测 `4294962296`） | 0 错，日志没有 GPU 错误 |
 | 异常客户端 | `bench/abuse_test.py --port P --model M --out F`：中途断开、超长、坏参数、并发，约 5 分钟 | 全部通过，之后照抄 0 错 |
 | 多模态 Recall 回归 | `bench/multimodal_recall_test.py --port P --model M --out F`：图片边界精确触发、三图采样、图尾边界、三轮多模态、图文并发 + 恢复探活 | 6/6 全过，0 断连/0 越界，日志无致命错误 |
