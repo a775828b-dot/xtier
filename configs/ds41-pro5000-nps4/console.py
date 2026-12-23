@@ -148,7 +148,7 @@ def build(o, port):
     if not base and (int(chunk) >= 65536 or int(slots) >= 46):
         env.update(MEM='0.88', XTIER_PREFILL_ASYNC_SYNC='1')
     if not base and o['cold'] == 'off':
-        env.update(XTIER_GPU_PREFILL_MIN='640', XTIER_HYBRID_PREFILL_MAX='640')
+        env.update(XTIER_GPU_PREFILL_MIN='2048', XTIER_HYBRID_PREFILL_MAX='2048')
     if not base:
         env.update(
             XTIER_CACHE_PROMPT='1',
