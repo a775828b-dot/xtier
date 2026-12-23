@@ -162,15 +162,17 @@ env, argv = console.build('glm53', {**console.defaults('glm53'), 'packs': 'off'}
 assert '--speculative-use-rejection-sampling' not in argv and env['XTIER_FP8_WEIGHTS'] == '0'
 assert 'XTIER_CACHE_ELASTIC' not in env
 env, argv = console.build('ds41', console.defaults('ds41'))
-assert env['DSPARK'] == '1' and env['BATCH'] == '49152' and env['XTIER_ENGRAM_CACHE_GIB'] == '4'
-assert env['XTIER_CACHE_SLOTS'] == '37'   # 48K chunks + in-place mHC + torch guard leave the memory of 37 slots with >=1.6 GiB usable free up to 400K; elastic adds up to 68
-assert env['XTIER_CACHE_ELASTIC_TORCH_GUARD_GIB'] == '1.6'
-# a chunk size bounds the slots (more would run a long prompt out of GPU memory); the baseline is production's layout
+assert env['DSPARK'] == '1' and env['BATCH'] == '65536' and env['XTIER_ENGRAM_CACHE_GIB'] == '4'
+assert env['XTIER_CACHE_SLOTS'] == '46' and env['MEM'] == '0.88' and env['XTIER_PREFILL_ASYNC_SYNC'] == '1'
+assert env['XTIER_CACHE_ELASTIC_TORCH_GUARD_GIB'] == '0'
+# Layer-major 64K fits 46 base hot slots alongside 1M KV + 100G NVMe KV; baseline (packs=off) stays at 22K / 50 slots
 ds = console.defaults('ds41')
-assert console.build('ds41', {**ds, 'slots': '50'})[0]['XTIER_CACHE_SLOTS'] == '37'
-assert console.build('ds41', {**ds, 'chunk': '32768', 'slots': '50'})[0]['XTIER_CACHE_SLOTS'] == '44'
-assert console.build('ds41', {**ds, 'chunk': '22528', 'slots': '50'})[0]['XTIER_CACHE_SLOTS'] == '50'
-assert console.build('ds41', {**ds, 'chunk': '22528'})[0]['XTIER_CACHE_SLOTS'] == '37'
+assert console.build('ds41', {**ds, 'slots': '52'})[0]['XTIER_CACHE_SLOTS'] == '46'
+assert console.build('ds41', {**ds, 'chunk': '49152', 'slots': '52'})[0]['XTIER_CACHE_SLOTS'] == '48'
+assert console.build('ds41', {**ds, 'chunk': '32768', 'slots': '52'})[0]['XTIER_CACHE_SLOTS'] == '50'
+assert console.build('ds41', {**ds, 'chunk': '22528', 'slots': '52'})[0]['XTIER_CACHE_SLOTS'] == '52'
+assert console.build('ds41', {**ds, 'chunk': '22528', 'slots': '37'})[0]['XTIER_CACHE_SLOTS'] == '37'
+assert console.build('ds41', {**ds, 'chunk': '49152'})[0]['XTIER_CACHE_ELASTIC_TORCH_GUARD_GIB'] == '1.6'
 l20 = console.defaults('ds41-l20')
 l20_env = console.build('ds41-l20', l20)[0]
 assert l20_env['XTIER_CACHE_SLOTS'] == '32' and l20_env['XTIER_CACHE_ELASTIC_BASE'] == '1.0'
@@ -181,15 +183,17 @@ assert env0['BATCH'] == '22528' and env0['XTIER_CACHE_SLOTS'] == '50'
 assert env['XTIER_CACHE_ELASTIC'] == '1' and env['XTIER_CACHE_ELASTIC_MAX_SLOTS'] == '68'
 assert 'XTIER_CACHE_ELASTIC' not in console.build('ds41', {**console.defaults('ds41'), 'packs': 'off'})[0]
 assert 'XTIER_COLD' not in env   # cold experts off by default
-# the CPU's share of a prefill (XTIER_PREFILL_CPU_SHARE): an option of the packs, on by default on this card, not
-# with cold experts; options saved before it existed start without it
-assert env['XTIER_PREFILL_CPU_SHARE'] == '1' and console.describe('ds41', ds).count('CPU 分担 prefill') == 1
+# the CPU's share of a prefill (XTIER_PREFILL_CPU_SHARE): opt-in on 64K Layer-Major (pure GPU MXFP8 by default)
+assert 'XTIER_PREFILL_CPU_SHARE' not in env and 'CPU 分担' not in console.describe('ds41', ds)
+ds_share_on = {**ds, 'cpushare': 'on'}
+assert console.build('ds41', ds_share_on)[0]['XTIER_PREFILL_CPU_SHARE'] == '1'
+assert console.describe('ds41', ds_share_on).count('CPU 分担 prefill') == 1
 old = {key: value for key, value in ds.items() if key != 'cpushare'}
 for other in ({'cpushare': 'off'}, {'packs': 'off'}, {'cold': '30'}):
-    assert 'XTIER_PREFILL_CPU_SHARE' not in console.build('ds41', {**ds, **other})[0], other
-    assert 'CPU 分担' not in console.describe('ds41', {**ds, **other}), other
+    assert 'XTIER_PREFILL_CPU_SHARE' not in console.build('ds41', {**ds_share_on, **other})[0], other
+    assert 'CPU 分担' not in console.describe('ds41', {**ds_share_on, **other}), other
 assert 'XTIER_PREFILL_CPU_SHARE' not in console.build('ds41', old)[0]
-assert console.validate('ds41', old)['cpushare'] == 'on'   # the page and a start through validate() fill the default
+assert console.validate('ds41', old)['cpushare'] == 'off'   # default off at 64K
 # the KV pool of all requests together (KV_POOL, the run script's --max-total-tokens): 1M tokens on this card with
 # the packs, whatever the context of a request (the option's label says so); one context for the baseline
 assert env['KV_POOL'] == '1048576' and env['CONTEXT'] == '1048576'

@@ -21,7 +21,7 @@ COLD_PATHS = [f'/data/fast/cold{i}/xtier-cold' for i in (1, 2, 3, 4)]
 # learnt 13-20 GiB for a 48K forward, 10.6 for 32K, 9-10 for 22K). Measured at 48K + 35: a 520K prompt, two requests
 # filling the 512K pool and two agent_bench rounds without an out-of-memory error, 69.0 of 71.7 GiB at the peak;
 # 32K + 43 and 22K + 50 read 520K prompts too. More slots than this are started as this many.
-CHUNK_SLOTS = {'65536': 27, '49152': 37, '32768': 44, '22528': 50, '20480': 50, '16384': 50}
+CHUNK_SLOTS = {'65536': 46, '49152': 48, '32768': 50, '22528': 52, '20480': 52, '16384': 52}
 # Tokens of the KV pool of all requests together (KV_POOL, the run script's --max-total-tokens), with the packs. The
 # server runs 4 requests at a time since 2026-11-12 (an agent and its sub-agents), and in a pool of one context what
 # the sub-agents read evicts the main session's cached prompt. 1,673 bytes a token: 0.86 GiB for the 512K tokens above
@@ -50,8 +50,8 @@ MODEL = {
     # README agent speed (production's agent_bench, two rounds, 2026-11-24: these defaults, compact verification,
     # context Recall on, expert calls of up to 24 tokens): decode of the long responses (>= 300 tokens),
     # cold prefill of the 64K / 500K sessions (mean of the rounds; both 500K rounds exceed 9,000 tok/s)
-    'bench': {'kind': 'agent', 'dec': '184.0', 'pre': '7909 / 9891 (64K单块 9573)',
-              'title': 'DeepSeek V4.1 Flash 1214 单会话 1M 实测（v0.2.3 / SGLang 22cc4c02cb）：5 域单发 138.2 tok/s（R2 139.6 / JSON 217.7 tok/s），decode_speed c=2/c=4 207.6 / 227.2 tok/s，agent_bench 101 请求 decode 184.0 tok/s（中位 251.2，500K 239.4 tok/s，复用 TTFT 1.36 s），950K 单会话 110.7 tok/s（25.67 ms/步）'},
+    'bench': {'kind': 'agent', 'dec': '186.6', 'pre': '7576 / 9933 (64K单块)',
+              'title': 'DeepSeek V4.1 Flash 1214 单会话 1M 实测（v0.2.5 / SGLang a0867fb934，64K/46 槽 + 100G NVMe KV）：decode_speed c=1 188.3 tok/s（+19.7%），agent_bench 77 请求 decode 186.6 tok/s（中位 269.6，accept 5.38，128k-write 197.9，500K 337.1 峰 418.5，复用 TTFT 1.38 s），64K/520K 冷预填 7,576 / 9,933 tok/s，950K 单会话 104.5 tok/s（28.04 ms/步，0 OOM），13 段 PPL 1.20924'},
     'options': _common() + [
         # compact since 2026-11-12, with 4 running requests: a step's time goes by the rows verified in all (a tier of
         # 6 rows each), so with several requests it pays to verify fewer tokens a request
@@ -68,12 +68,12 @@ MODEL = {
         {'key': 'engram', 'label': 'Engram 行缓存', 'default': '4',
          'choices': [['4', '4 GiB · 实测'], ['8', '8 GiB'], ['16', '16 GiB']]},
         elastic_option('on', 'decode 时多 13–15 槽 / 层（至多 68），agent 每步 −4%（10-26）；超过约 66 槽 GPU 一侧成瓶颈'),
-        {'key': 'slots', 'label': '热专家槽 / 层', 'default': '37',
-         'choices': [['27', '27 · 配 64K 分块'], ['37', '37 · 实测 · 配 48K 分块'], ['44', '44 · 配 32K 分块'], ['47', '47'], ['50', '50 · 配 22K 及以下分块']],
-         'hint': '读长提示时每层常备的槽数；decode 时弹性热专家把分块用的显存还回来，补到 68 槽',
+        {'key': 'slots', 'label': '热专家槽 / 层', 'default': '46',
+         'choices': [['46', '46 · 实测 · 配 64K 单块'], ['48', '48 · 配 48K 分块'], ['50', '50 · 配 32K 分块'], ['52', '52 · 配 22K 及以下分块'], ['44', '44'], ['37', '37'], ['27', '27']],
+         'hint': '读长提示时每层常备的槽数（L0..L19 分层子块 64K 预填下 46 槽与 1M KV + 100G NVMe KV 并存并留足余量）；decode 时弹性热专家补到 68 槽',
          'off_when': [{'packs': 'off'}]},
-        {'key': 'chunk', 'label': 'Prefill 分块', 'default': '49152',
-         'choices': [['65536', '64K · 1 块冷预填'], ['49152', '48K · 实测'], ['32768', '32K'], ['22528', '22K'], ['20480', '20K'], ['16384', '16K']],
+        {'key': 'chunk', 'label': 'Prefill 分块', 'default': '65536',
+         'choices': [['65536', '64K · 实测 · 1 块冷预填'], ['49152', '48K'], ['32768', '32K'], ['22528', '22K'], ['20480', '20K'], ['16384', '16K']],
          'hint': '每读一块都要把各层不在热专家槽里的专家传上显卡，约 2.5 秒，和块的大小无关；块越大，这段时间摊给越多 token：'
                  '48K 比 22K 冷 prefill 快约 30%，decode 不变（11-11 实测）。一块的 forward 要的显存从热专家槽里让：'
                  '48K 配 35 槽、32K 配 43 槽、22K 配 50 槽', 'off_when': [{'packs': 'off'}]},
@@ -85,9 +85,8 @@ MODEL = {
         miss_option([{'cold': c} for c in ('10', '20', '30')]),   # not on layers with cold experts
         # 2026-11-11: the cold prefill of a 128K prompt +3% at 48K chunks, of 64K / 520K prompts +10% / +7% at 22K
         # chunks, decode unchanged; on by default since then. Not on layers with cold experts
-        share_option('on', '读长提示时 CPU 是空的：路由少的专家块不传上显卡，交给 CPU 同时算。48K 分块下冷 prefill 约快 3%，'
-                           '22K 分块下快 7–10%（11-11 实测），decode 不变。CPU 算的那部分用 BF16 激活（GPU 是 MXFP8），'
-                           '输出和关着时有微小差别', [{'cold': c} for c in ('10', '20', '30')]),
+        share_option('off', '读长提示时路由少的专家块交给 CPU 同时算。64K 分层子块预填走纯 GPU MXFP8 DMA 流水（零 BF16 数值差，'
+                            '且不与环形 DMA Scale 预打包及 io_uring 争核），默认关；22K/32K 分块可按需开启', [{'cold': c} for c in ('10', '20', '30')]),
         # 2026-11-11 at 48K chunks, a 227K-token cold prompt beside a decoding request (158 tok/s alone), 72 steps
         # measured: the decoding request keeps 20% of its speed and waits 7.4 s at the longest, the prompt's first
         # token comes after 44.5 s against 37.4 s alone (484K tokens: 96.0 against 74.3 s). 48 steps (the default of
@@ -107,7 +106,7 @@ MODEL = {
     'notes': [{'when': {'packs': 'off'}, 'text': '基线：Triton 块 FP8、不开 Engram 提前查表与草稿词表头 FP8；22K 分块、50 槽'},
               *[{'when': {'packs': 'on', 'chunk': c, 'slots': s}, 'warn': True,
                  'text': f'{int(c) // 1024}K 分块的显存只够 {n} 槽：按 {n} 槽启动'}
-                for c, n in CHUNK_SLOTS.items() for s in ('44', '47', '50') if int(s) > n],
+                for c, n in CHUNK_SLOTS.items() for s in ('52', '50', '48', '46', '44', '37') if int(s) > n],
               *[{'when': {'packs': 'on', 'elastic': 'off', 'chunk': c}, 'warn': True,
                  'text': f'弹性热专家关着：decode 只有 {CHUNK_SLOTS[c]} 槽（开着补到 68），会变慢；要关弹性请用 22K 分块配 50 槽'}
                 for c in ('65536', '49152', '32768')],
@@ -139,10 +138,15 @@ def build(o, port):
                    XTIER_DRAFT_LMHEAD_FP8='0', XTIER_ENGRAM_LOOKAHEAD='0', XTIER_DS_MARKOV_PAD2='0', XTIER_RECALL='0',
                    XTIER_DS_MHC_BF16X3='0', XTIER_DS_MHC_INPLACE='0', XTIER_DS_SM120_INDEXER='0', XTIER_DS_MXFP8_AUTOTUNE='0', XTIER_DS_SKIP_INTERMEDIATE_SWA_REPLAY='0',
                    XTIER_DS_WO_A_PREFILL='0', XTIER_GPU_PREFILL_MIN='1024', XTIER_HYBRID_PREFILL_MAX='1024',
-                   XTIER_CACHE_PROMPT='0', XTIER_PRESTASH_K='0', XTIER_DSPARK_TRUNCATE='0')
+                   XTIER_CACHE_PROMPT='0', XTIER_PRESTASH_K='0', XTIER_DSPARK_TRUNCATE='0',
+                   XTIER_DS_LAYER_MAJOR_PREFILL='0', XTIER_DRAFT_LMHEAD_FP4='0',
+                   XTIER_DS_CERT_PRUNE='0', XTIER_PREFILL_ASYNC_SYNC='0', XTIER_DSPARK_SUPERBLOCK='0')
     elif o['elastic'] == 'on':   # past ~66 slots the GPU side of a layer is the slower one (planner, 10-26)
+        guard = '0' if int(chunk) >= 65536 else '1.6'
         env.update(XTIER_CACHE_ELASTIC='1', XTIER_CACHE_ELASTIC_MAX_SLOTS='68',
-                   XTIER_CACHE_ELASTIC_TORCH_GUARD_GIB='1.6')
+                   XTIER_CACHE_ELASTIC_TORCH_GUARD_GIB=guard)
+    if not base and (int(chunk) >= 65536 or int(slots) >= 46):
+        env.update(MEM='0.88', XTIER_PREFILL_ASYNC_SYNC='1')
     if not base and o['cold'] == 'off':
         env.update(XTIER_GPU_PREFILL_MIN='640', XTIER_HYBRID_PREFILL_MAX='640')
     if not base:

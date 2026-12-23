@@ -40,6 +40,11 @@ struct Impl {
     void (*last_timings)(void*,double*);
     int (*localize)(void*);
     int (*shard)(void*,int,void**,size_t*);
+    int (*compress_scales)(void*);
+    int (*scales_compressed)(void*);
+    int (*scale_group)(void*);
+    int (*decode_scales)(void*,int,int,int,uint8_t*,size_t);
+    int (*pack_chunk)(void*,int,int,int,int,uint8_t*,uint8_t*,uint8_t*,uint8_t*);
     int (*nodes)(void*);
     int (*topology_nodes)();
     int (*worker_cpus)(int,int*,int);
@@ -93,7 +98,12 @@ const Impl *load(const char *isa) {
             bind(h,p,"xtier_cold_attach",m.cold_attach)&&bind(h,p,"xtier_slot_pin",m.slot_pin)&&
             bind(h,p,"xtier_slot_unpin",m.slot_unpin)&&bind(h,p,"xtier_cold_plan_stats",m.cold_plan_stats)&&
             bind(h,p,"xtier_forward_decode",m.forward_decode)&&bind(h,p,"xtier_prestash_l3",m.prestash_l3)&&
-            bind(h,p,"xtier_tail_stats",m.tail_stats);
+            bind(h,p,"xtier_tail_stats",m.tail_stats)&&
+            bind(h,p,"xtier_compress_scales",m.compress_scales)&&
+            bind(h,p,"xtier_scales_compressed",m.scales_compressed)&&
+            bind(h,p,"xtier_scale_group",m.scale_group)&&
+            bind(h,p,"xtier_decode_scales",m.decode_scales)&&
+            bind(h,p,"xtier_pack_chunk",m.pack_chunk);
     if(!ok)return nullptr;
     m.name=isa;
     return &m;
@@ -174,6 +184,16 @@ void xtier_destroy(void *plan){if(auto p=impl())p->destroy(plan);}
 void xtier_last_timings(void *plan,double *out){if(auto p=impl())p->last_timings(plan,out);}
 int xtier_localize(void *plan){auto p=impl();return p?p->localize(plan):-1;}
 int xtier_shard(void *plan,int node,void **pointers,size_t *bytes){auto p=impl();return p?p->shard(plan,node,pointers,bytes):-1;}
+int xtier_compress_scales(void *plan){auto p=impl();return p?p->compress_scales(plan):-1;}
+int xtier_scales_compressed(void *plan){auto p=impl();return p?p->scales_compressed(plan):-1;}
+int xtier_scale_group(void *plan){auto p=impl();return p?p->scale_group(plan):-1;}
+int xtier_decode_scales(void *plan,int slot,int node,int piece,uint8_t *dst,size_t dst_bytes) {
+    auto p=impl();return p?p->decode_scales(plan,slot,node,piece,dst,dst_bytes):-1;
+}
+int xtier_pack_chunk(void *plan,int e0,int e1,int up_first,int interleave_scales,
+                     uint8_t *dst_w13,uint8_t *dst_w2,uint8_t *dst_s13,uint8_t *dst_s2) {
+    auto p=impl();return p?p->pack_chunk(plan,e0,e1,up_first,interleave_scales,dst_w13,dst_w2,dst_s13,dst_s2):-1;
+}
 int xtier_nodes(void *plan){auto p=impl();return p?p->nodes(plan):-1;}
 int xtier_topology_nodes(){auto p=impl();return p?p->topology_nodes():-1;}
 int xtier_worker_cpus(int threads,int *cpus,int capacity){auto p=impl();return p?p->worker_cpus(threads,cpus,capacity):-1;}

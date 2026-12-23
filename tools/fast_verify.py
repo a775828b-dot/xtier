@@ -192,6 +192,7 @@ def select_tier1_tests(scopes):
         add('elastic_check', [py, 'tests/elastic_check.py'])
         add('pool_wrap_check', [py, 'tests/pool_wrap_check.py'])
         add('rows_tinylfu_check', [py, 'tests/rows_tinylfu_check.py'])
+        add('rows_uring_check', [py, 'tests/rows_uring_check.py'])
         add('graph_poison_check', [py, 'tests/graph_poison_check.py'])
         add('tables_check', [py, 'tests/tables_check.py'])
         add('prefill_cpu_share_check', [py, 'tests/prefill_cpu_share_check.py'])
@@ -219,6 +220,7 @@ def select_tier1_tests(scopes):
     if 'speculative' in sc:
         add('spec_truncate_check', [py, 'tests/spec_truncate_check.py'])
         add('dspark_truncate_compact_check', [py, 'tests/dspark_truncate_compact_check.py'])
+        add('dspark_superblock_check', [py, 'tests/dspark_superblock_check.py'])
         add('spec_online_grammar_check', [py, 'tests/spec_online_grammar_check.py'])
     if 'ds41' in sc:
         add('ds_sparse_mla_check', [py, 'tests/ds_sparse_mla_check.py'])
@@ -230,6 +232,11 @@ def select_tier1_tests(scopes):
         add('ds_wo_a_check', [py, 'tests/ds_wo_a_check.py'])
         add('ds_w8a16_check', [py, 'tests/ds_w8a16_check.py'])
         add('draft_lmhead_fp8_check', [py, 'tests/draft_lmhead_fp8_check.py'])
+        add('draft_lmhead_fp4_check', [py, 'tests/draft_lmhead_fp4_check.py'])
+        add('mxfp4_s2b_check', [py, 'tests/mxfp4_s2b_check.py'])
+        add('prefill_slab_check', [py, 'tests/prefill_slab_check.py'])
+        add('layer_major_prefill_check', [py, 'tests/layer_major_prefill_check.py'])
+        add('dsa_cert_prune_check', [py, 'tests/dsa_cert_prune_check.py'])
         add_preset_suite('ds41_1017')
     if 'qwen38' in sc:
         add('qsa_decode_check', [py, 'tests/qsa_decode_check.py'])

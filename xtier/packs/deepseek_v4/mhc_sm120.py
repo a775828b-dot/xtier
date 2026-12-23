@@ -266,9 +266,12 @@ def mhc_post_combine_norm_prefill_inplace(
     pre: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
+    *,
+    out: torch.Tensor | None = None,
 ):
     m, h = x.shape
-    out = torch.empty_like(x)
+    if out is None:
+        out = torch.empty_like(x)
     _mhc_post_combine_norm_inplace_kernel[(m,)](
         x, residual, post, comb, pre, weight, out, m, float(eps), H=h, BH=1024, num_warps=8
     )
@@ -398,6 +401,9 @@ def _autotune_prefill_cutlass_hook(original, self, num_tokens: int, *, dtype: to
     from flashinfer.fused_moe.utils import map_to_hybrid_bucket_uncapped
     from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 
+    from xtier.packs.deepseek_v4 import layer_major_prefill
+    if layer_major_prefill.enabled() and num_tokens >= layer_major_prefill.min_tokens():
+        num_tokens = min(num_tokens, layer_major_prefill.subchunk_size())
     num_tokens = map_to_hybrid_bucket_uncapped(num_tokens)
     # FlashInfer 0.7.5+ _rand_scaled builds two FP32 temporaries (17.2 GB at 65536x32768);
     # in-place uniform_ keeps the exact [-5, 5] distribution within 9.4 GB peak.

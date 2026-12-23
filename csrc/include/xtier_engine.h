@@ -115,6 +115,21 @@ void xtier_last_timings(void *plan, double *times);
 // instead of /16 for all scale widths; rows node*I/N..
 // (gate/up) and node*H/N.. (down) of the original tensors. Returns 0 or -1.
 int xtier_shard(void *plan, int node, void **pointers, size_t *bytes);
+// Compress MXFP4 UE8M0 block scales in-place into 80-block 2-bit delta chunks + lossless 0xFF escape sidecar.
+// Returns 0 on success (or already compressed), 1 if not applicable (non-MXFP4 or cold-slot plan), <0 on error.
+int xtier_compress_scales(void *plan);
+// 1 if s2b scale compression is active on this plan, 0 otherwise, -1 on null plan.
+int xtier_scales_compressed(void *plan);
+// Block scale group size: 16 (NVFP4) or 32 (MXFP4/MXFP8), -1 on null plan.
+int xtier_scale_group(void *plan);
+// Decode one slot's scale piece (piece: 2=gate scales, 3=up scales, 5=down scales) on worker `node`
+// into uncompressed row-major uint8 bytes at `dst`. Works for both raw and s2b-compressed plans. 0 or -1.
+int xtier_decode_scales(void *plan, int slot, int node, int piece, uint8_t *dst, size_t dst_bytes);
+// Pack experts [e0, e1) from NUMA shards into contiguous host buffers (typically a pinned DMA slab).
+// Any dst_* pointer may be NULL to skip that tensor. up_first!=0 orders w13/s13 as [up; gate].
+// interleave_scales!=0 writes s13/s2 directly in CUTLASS SWIZZLED_128x4 layout. 0 or -1.
+int xtier_pack_chunk(void *plan, int e0, int e1, int up_first, int interleave_scales,
+                     uint8_t *dst_w13, uint8_t *dst_w2, uint8_t *dst_s13, uint8_t *dst_s2);
 // Number of worker nodes (weight shards) of the plan, or -1.
 int xtier_nodes(void *plan);
 int xtier_topology_nodes(void);

@@ -38,6 +38,10 @@ def lib():
         c.xtier_rows_preload_scales.restype = C.c_int
         c.xtier_rows_lookup.argtypes = [_P]
         c.xtier_rows_prefetch.argtypes = [_P, _P, _U]
+        c.xtier_rows_prefetch_try.argtypes = [_P, _P, _U]
+        c.xtier_rows_prefetch_try.restype = C.c_int
+        c.xtier_rows_backend.argtypes = [_P]
+        c.xtier_rows_backend.restype = C.c_int
         for name in ('xtier_rows_stats', 'xtier_rows_io_stats', 'xtier_rows_timing'):
             getattr(c, name).argtypes = [_P, C.POINTER(_U)]
         c.xtier_rows_close.argtypes = [_P]
@@ -111,6 +115,17 @@ class RowStore:
             return
         ids = ids.to(device='cpu', dtype=torch.int64).contiguous()
         self.lib.xtier_rows_prefetch(self.store, ids.data_ptr(), ids.numel())
+
+    def prefetch_try(self, ids):
+        """Non-blocking advisory prefetch for decode hints; returns True if lock acquired and prefetch ran."""
+        if not self.store or ids.numel() == 0:
+            return False
+        ids = ids.to(device='cpu', dtype=torch.int64).contiguous()
+        return bool(self.lib.xtier_rows_prefetch_try(self.store, ids.data_ptr(), ids.numel()))
+
+    def backend_name(self):
+        code = int(self.lib.xtier_rows_backend(self.store)) if self.store else 0
+        return {0: 'pread', 1: 'io_uring', 2: 'ram'}.get(code, 'unknown')
 
     def _counters(self, name, keys):
         out = (_U * 4)()

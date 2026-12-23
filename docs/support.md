@@ -72,9 +72,9 @@ MiniMax-M3.1-Flash 只在 RTX PRO 5000 上跑过整模型，用 SGLang 的 M3.1 
 | 未命中专家 GPU 代算 | 三个模型能跑；本机反而变慢，弱 CPU 只模拟过（8 线程 +6–7%） | 关 |
 | 投机解码 | DeepSeek DSpark、GLM EAGLE、Qwen MTP，都是整模型 | 启动台按模型 |
 
-## v0.2.4 的测试环境
+## v0.2.5 的测试环境
 
-SGLang 跟到 main `a0867fb934`（较 `22cc4c02cb` 推进 502 个提交，零 SGLang 源码补丁；Python 依赖版本零变更：`torch 2.15.0`、`triton 3.9.0`、`flashinfer-python 0.7.7`、`sglang-kernel 0.4.12`、`sgl-deep-gemm 0.3.0`、`sgl-flash-mla 1.0.5`、`sgl-deepseek-recipe 0.2.3`），完成 **DeepSeek V4.1 Flash 1214（单会话 1M）** 全量 Tier 3、SM86 整模型模拟与 `hy4flash` / `qwen38` Tier 2 回归，详见[发版报告](reports/2026-12-21-v0.2.4-sglang-a0867fb.md)。
+SGLang 维持官方 main `a0867fb934`（零 SGLang 源码补丁；Python 依赖版本零变更：`torch 2.15.0`、`triton 3.9.0`、`flashinfer-python 0.7.7`、`sglang-kernel 0.4.12`、`sgl-deep-gemm 0.3.0`、`sgl-flash-mla 1.0.5`、`sgl-deepseek-recipe 0.2.3`），完成 **DeepSeek V4.1 Flash 1214（单会话 1M + 64K/46 槽 + 100G NVMe KV）** 全量 Tier 3、SM86 整模型模拟与 `hy4flash` / `qwen38` / `glm53` 全部三模型 Tier 2 回归，详见[发版报告](reports/2026-12-23-v0.2.5-ds41-lossless-speedup.md)。
 
 | 项目 | 版本 |
 |---|---|

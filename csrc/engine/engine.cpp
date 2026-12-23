@@ -28,6 +28,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -111,21 +113,29 @@ alignas(64) constexpr auto unpack_shift=[] {
     for(int b=0;b<64;b++){int j=b/2;t[b]=uint8_t((8*((j/2)%8)+4*(j%2)+63)&63);}
     return t;
 }();
+// Memory-folded vpmovzxwq unpack: each qword holds 2 bytes (4 nibbles) in bits 0..15, so within every
+// qword bytes {0..7} shift by {63,63,3,3,7,7,11,11} (mod 64) to place each nibble in bits 1..4.
+alignas(64) constexpr auto unpack_shift_zxwq=[] {
+    std::array<uint8_t,64> t{};
+    constexpr uint8_t pat[8]={63,63,3,3,7,7,11,11};
+    for(int b=0;b<64;b++)t[b]=pat[b&7];
+    return t;
+}();
 alignas(64) constexpr auto unpack_select=[] {
     std::array<uint8_t,64> t{};
     for(int b=0;b<64;b++)t[b]=uint8_t((b%2)|(b/2>=16?64:0));
     return t;
 }();
 inline __m512bh unpack(const uint8_t *p,const uint8_t *s, const std::array<uint16_t,16>* table=lut.data(), bool mx=false) {
-    __m512i v=_mm512_permutexvar_epi64(_mm512_setr_epi64(0,0,0,0,1,1,1,1),_mm512_castsi128_si512(_mm_loadu_si128((const __m128i*)p)));
+    __m512i v=_mm512_cvtepu16_epi64(_mm_loadu_si128((const __m128i*)p));
     if(mx) {
         // MXFP4 shares one UE8M0 scale across all 32 weights: single table load + 1-source vpermb (bitwise identical).
-        __m512i idx=_mm512_ternarylogic_epi32(_mm512_multishift_epi64_epi8(_mm512_load_si512(unpack_shift.data()),v),
+        __m512i idx=_mm512_ternarylogic_epi32(_mm512_multishift_epi64_epi8(_mm512_load_si512(unpack_shift_zxwq.data()),v),
                                               _mm512_set1_epi8(0x1E),_mm512_set1_epi16(0x0100),0xEA);
         __m512i t0=_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*)table[s[0]].data()));
         return (__m512bh)_mm512_permutexvar_epi8(idx,t0);
     }
-    __m512i idx=_mm512_ternarylogic_epi32(_mm512_multishift_epi64_epi8(_mm512_load_si512(unpack_shift.data()),v),
+    __m512i idx=_mm512_ternarylogic_epi32(_mm512_multishift_epi64_epi8(_mm512_load_si512(unpack_shift_zxwq.data()),v),
                                           _mm512_set1_epi8(0x1E),_mm512_load_si512(unpack_select.data()),0xEA);  // (a&b)|c
     __m512i t0=_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*)table[s[0]].data()));
     __m512i t1=_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*)table[s[1]].data()));
@@ -513,7 +523,200 @@ Bytes alloc(size_t n,int node) {
 #endif
     return memory; // Pages are committed by their owning workers during initialization.
 }
-struct Shard {Bytes gate,up,down,sg,su,sd;};
+// Lossless 2-bit delta compression for MXFP4 UE8M0 block scales (Mxfp4Scale2b / s2b).
+// Each row of M scale blocks is split into fixed 80-block chunks (e.g. H=5120 -> 2x80 = 42B/row,
+// I=2304 -> 1x72 = 19B/row). Tag byte per chunk:
+//   0x00        -> all zeros
+//   0x01..0xFE  -> base scale `tag` + 2-bit LSB-first deltas (0..3)
+//   0xFF        -> lossless escape sidecar (mixed 0x00, 0xFF, or span > 3); uint32 byte offset in payload[0..3].
+constexpr int S2B_CHUNK_MAX=80;
+inline int s2b_nchunks(int M){return (M+S2B_CHUNK_MAX-1)/S2B_CHUNK_MAX;}
+inline int s2b_cstride(int M){int cb=std::min(M,S2B_CHUNK_MAX);return 1+std::max(4,(cb+3)/4);}
+#if XTIER_AVX512 && defined(__AVX512VBMI__)
+alignas(32) constexpr uint8_t s2b_ctrl32[32]={
+    0,2,4,6,8,10,12,14, 16,18,20,22,24,26,28,30,
+    32,34,36,38,40,42,44,46, 48,50,52,54,56,58,60,62
+};
+#endif
+inline void s2b_encode_row(const uint8_t *src,int M,int n_chunks,int cstride,uint8_t *dst,std::vector<uint8_t> &esc) {
+    for(int c=0;c<n_chunks;c++) {
+        const int off=c*S2B_CHUNK_MAX;
+        const int nb=std::min(S2B_CHUNK_MAX,M-off);
+        uint8_t *cp=dst+size_t(c)*cstride;
+        std::memset(cp,0,size_t(cstride));
+        uint8_t mn=255,mx=0;
+        for(int k=0;k<nb;k++){uint8_t v=src[off+k];if(v<mn)mn=v;if(v>mx)mx=v;}
+        if(mx==0) {
+            cp[0]=0x00;
+        } else if(mn>=1&&mx<=254&&(mx-mn)<=3) {
+            cp[0]=mn;
+            uint8_t *pay=cp+1;
+            for(int k=0;k<nb;k++)pay[k>>2]|=uint8_t((src[off+k]-mn)<<((k&3)*2));
+        } else {
+            cp[0]=0xFF;
+            if(esc.size()+size_t(nb)>0xFFFFFFFFull)throw std::runtime_error("s2b escape sidecar overflow");
+            uint32_t eoff=uint32_t(esc.size());
+            std::memcpy(cp+1,&eoff,4);
+            esc.insert(esc.end(),src+off,src+off+nb);
+        }
+    }
+}
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+__attribute__((noinline))
+#else
+inline
+#endif
+void s2b_decode_row(const uint8_t *src,const uint8_t *esc,uint8_t *dst,int M,int n_chunks,int cstride) {
+    for(int c=0;c<n_chunks;c++) {
+        const int off=c*S2B_CHUNK_MAX;
+        const int nb=std::min(S2B_CHUNK_MAX,M-off);
+        const uint8_t *cp=src+size_t(c)*cstride;
+        uint8_t *out=dst+off;
+        const uint8_t tag=cp[0];
+        if(tag==0x00) {
+            std::memset(out,0,size_t(nb));
+        } else if(tag==0xFF) {
+            uint32_t eoff=0;std::memcpy(&eoff,cp+1,4);
+            std::memcpy(out,esc+eoff,size_t(nb));
+        } else {
+            const uint8_t *pay=cp+1;
+            int k=0;
+#if XTIER_AVX512 && defined(__AVX512VBMI__)
+            const __m256i c32=_mm256_load_si256(reinterpret_cast<const __m256i*>(s2b_ctrl32));
+            const __m256i m3=_mm256_set1_epi8(3);
+            const __m256i tv=_mm256_set1_epi8(char(tag));
+            for(;k+32<=nb;k+=32) {
+                int64_t q;std::memcpy(&q,pay+(k>>2),8);
+                __m256i v=_mm256_set1_epi64x(q);
+                __m256i d=_mm256_and_si256(_mm256_multishift_epi64_epi8(c32,v),m3);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(out+k),_mm256_add_epi8(d,tv));
+            }
+            if(k+16<=nb) {
+                uint32_t q32;std::memcpy(&q32,pay+(k>>2),4);
+                __m128i v=_mm_set1_epi64x(int64_t(q32));
+                __m128i d=_mm_and_si128(_mm_multishift_epi64_epi8(_mm256_castsi256_si128(c32),v),_mm256_castsi256_si128(m3));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out+k),_mm_add_epi8(d,_mm256_castsi256_si128(tv)));
+                k+=16;
+            }
+            if(k+8<=nb) {
+                uint16_t q16;std::memcpy(&q16,pay+(k>>2),2);
+                __m128i v=_mm_set1_epi64x(int64_t(q16));
+                __m128i d=_mm_and_si128(_mm_multishift_epi64_epi8(_mm256_castsi256_si128(c32),v),_mm256_castsi256_si128(m3));
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(out+k),_mm_add_epi8(d,_mm256_castsi256_si128(tv)));
+                k+=8;
+            }
+            for(;k<nb;k++)out[k]=uint8_t(tag+((pay[k>>2]>>((k&3)*2))&3));
+#else
+            const __m256i dup=_mm256_setr_epi8(
+                0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3,
+                0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3);
+            const __m256i m0=_mm256_set1_epi32(0x00000003);
+            const __m256i m1=_mm256_set1_epi32(0x00000300);
+            const __m256i m2=_mm256_set1_epi32(0x00030000);
+            const __m256i m3=_mm256_set1_epi32(0x03000000);
+            const __m256i tv=_mm256_set1_epi8(char(tag));
+            for(;k+32<=nb;k+=32) {
+                uint32_t lo4,hi4;
+                std::memcpy(&lo4,pay+(k>>2),4);std::memcpy(&hi4,pay+(k>>2)+4,4);
+                __m256i raw=_mm256_set_epi32(0,0,0,int(hi4),0,0,0,int(lo4));
+                __m256i b=_mm256_shuffle_epi8(raw,dup);
+                __m256i d0=_mm256_and_si256(b,m0);
+                __m256i d1=_mm256_and_si256(_mm256_srli_epi32(b,2),m1);
+                __m256i d2=_mm256_and_si256(_mm256_srli_epi32(b,4),m2);
+                __m256i d3=_mm256_and_si256(_mm256_srli_epi32(b,6),m3);
+                __m256i d=_mm256_or_si256(_mm256_or_si256(d0,d1),_mm256_or_si256(d2,d3));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(out+k),_mm256_add_epi8(d,tv));
+            }
+            for(;k<nb;k++)out[k]=uint8_t(tag+((pay[k>>2]>>((k&3)*2))&3));
+#endif
+        }
+    }
+}
+// Exact CUTLASS SWIZZLED_128x4 scatter for one row r of C scale bytes (C%4==0, expert total rows % 128 == 0).
+inline void scatter_swizzle_128x4_row(const uint8_t *src,uint8_t *dst_expert,int r,int C) {
+    uint8_t *base=dst_expert+size_t(r>>7)*size_t(128*C)+size_t(r&31)*16+size_t((r>>5)&3)*4;
+    const int ncg=C>>2;
+    for(int cg=0;cg<ncg;cg++) {
+        uint32_t v;std::memcpy(&v,src+(cg<<2),4);
+        std::memcpy(base+size_t(cg)*512,&v,4);
+    }
+}
+// Sequential streaming SWIZZLED_128x4 pack from a 128-row L1-resident tile [128, C] (C%4==0) into dst_block [128*C].
+// Writes 16 contiguous bytes per inner iteration in strictly ascending address order (zero strided RMW thrashing).
+inline void pack_swizzle_128x4_block(const uint8_t *tile,uint8_t *dst_block,int C) {
+    const int ncg=C>>2;
+    for(int cg=0;cg<ncg;cg++) {
+        uint8_t *out=dst_block+size_t(cg)*512;
+        const size_t col=size_t(cg)<<2;
+        for(int sr=0;sr<32;sr++) {
+            uint32_t v0,v1,v2,v3;
+            std::memcpy(&v0,tile+size_t(sr)*size_t(C)+col,4);
+            std::memcpy(&v1,tile+size_t(sr+32)*size_t(C)+col,4);
+            std::memcpy(&v2,tile+size_t(sr+64)*size_t(C)+col,4);
+            std::memcpy(&v3,tile+size_t(sr+96)*size_t(C)+col,4);
+            __m128i vec=_mm_set_epi32(int(v3),int(v2),int(v1),int(v0));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out+size_t(sr)*16),vec);
+        }
+    }
+}
+// Lightweight helper thread pool for prefill chunk packing (never contends with Executor::call_lock).
+class PackPool {
+    std::mutex mu,work_mu;
+    std::condition_variable cv,done_cv;
+    std::vector<std::thread> threads;
+    std::function<void(int)> fn;
+    int n_items=0,active=0;
+    std::atomic<int> next_item{0};
+    uint64_t gen=0;
+    bool quit=false;
+public:
+    explicit PackPool(int n) {
+        threads.reserve(size_t(n));
+        for(int i=0;i<n;i++)threads.emplace_back([this] {
+            uint64_t seen=0;
+            for(;;) {
+                std::function<void(int)> local_fn;
+                int total=0;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk,[&]{return quit||gen!=seen;});
+                    if(quit)return;
+                    seen=gen;local_fn=fn;total=n_items;
+                }
+                for(;;) {
+                    int idx=next_item.fetch_add(1,std::memory_order_relaxed);
+                    if(idx>=total)break;
+                    local_fn(idx);
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    if(--active==0)done_cv.notify_one();
+                }
+            }
+        });
+    }
+    ~PackPool() {
+        {std::lock_guard<std::mutex> lk(mu);quit=true;}
+        cv.notify_all();
+        for(auto &t:threads)if(t.joinable())t.join();
+    }
+    void run(int count,std::function<void(int)> f) {
+        if(count<=1){for(int i=0;i<count;i++)f(i);return;}
+        std::lock_guard<std::mutex> wl(work_mu);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            fn=std::move(f);n_items=count;next_item.store(0,std::memory_order_relaxed);
+            active=int(threads.size());gen++;
+        }
+        cv.notify_all();
+        std::unique_lock<std::mutex> lk(mu);
+        done_cv.wait(lk,[&]{return active==0;});
+        fn=nullptr;
+    }
+};
+PackPool &pack_pool(){static PackPool pool(std::min(16,std::max(8,topology().nodes*2)));return pool;}
+
+struct Shard {Bytes gate,up,down,sg,su,sd,esc_g,esc_u,esc_d;};
 // row: first intermediate row of this group (prefix sum of counts; compact layout); slot: the RAM slot of the expert's weights.
 struct Group {int expert=0,slot=0,count=0,row=0;int token[MAX_M]{};float route[MAX_M]{};};
 struct alignas(64) Done {std::atomic<uint64_t> epoch{0};};
@@ -852,6 +1055,12 @@ struct PlanBase {
     virtual void unpin(int slot)=0;
     virtual void cold_stats(double *out)=0;
     virtual void tail_stats(double *out)=0;
+    virtual int compress_scales()=0;
+    virtual int scales_compressed() const=0;
+    virtual int scale_group() const=0;
+    virtual int decode_scales(int slot,int node,int piece,uint8_t *dst,size_t dst_bytes) const=0;
+    virtual int pack_chunk(int e0,int e1,int up_first,int interleave_scales,
+                           uint8_t *dst_w13,uint8_t *dst_w2,uint8_t *dst_s13,uint8_t *dst_s2) const=0;
 };
 template<int FMT> class Plan: public PlanBase {
     static constexpr int scale_format=FMT,scale_shift=(FMT==0)?4:5,weight_shift=(FMT==2)?0:1;
@@ -939,6 +1148,9 @@ template<int FMT> class Plan: public PlanBase {
     // DeepSeek V4 reference; off by default (Qwen3.8 keeps the FP32 path bit for bit).
     bool down_bf16=false;
     bool nvfp4_ymm=true;
+    bool s2b_active=false;
+    int s2b_g_chunks=0,s2b_g_cstride=0,s2b_g_rstride=0;
+    int s2b_d_chunks=0,s2b_d_cstride=0,s2b_d_rstride=0;
     int32_t prestash_list[16]{};
     int prestash_n=0;
     // XTIER_DYNAMIC=1|2 (decode, m<=DECODE_M): workers of a node claim Gate/Down row chunks
@@ -1107,15 +1319,33 @@ template<int FMT> class Plan: public PlanBase {
         // Rows per iteration: 2 up to XTIER_WIDE_ROWS_M (default 2, avoiding ZMM/GP spills
         // at M=3..6), 1 beyond. Row results do not depend on R.
         constexpr int R=(M<=XTIER_WIDE_ROWS_M)?2:1;
+        alignas(32) uint8_t sg_dec[FMT==1?R:1][FMT==1?1024:1];
+        alignas(32) uint8_t su_dec[FMT==1?R:1][FMT==1?1024:1];
+        (void)sg_dec;(void)su_dec;
         for(int r=begin;r<end;r+=R) {
             __m512 ag[R][M],au[R][M];
             for(int j=0;j<R;j++)for(int t=0;t<M;t++){ag[j][t]=_mm512_setzero_ps();au[j][t]=_mm512_setzero_ps();}
+            const uint8_t *sg_row[R],*su_row[R];
+            for(int j=0;j<R;j++) {
+                size_t base=slot*IN+r+j;
+                if constexpr(FMT==1) {
+                    if(s2b_active) {
+                        s2b_decode_row(s.sg.get()+base*s2b_g_rstride,s.esc_g.get(),sg_dec[j],H>>5,s2b_g_chunks,s2b_g_cstride);
+                        s2b_decode_row(s.su.get()+base*s2b_g_rstride,s.esc_u.get(),su_dec[j],H>>5,s2b_g_chunks,s2b_g_cstride);
+                        sg_row[j]=sg_dec[j];su_row[j]=su_dec[j];
+                    } else {
+                        sg_row[j]=s.sg.get()+base*(H>>scale_shift);su_row[j]=s.su.get()+base*(H>>scale_shift);
+                    }
+                } else {
+                    sg_row[j]=s.sg.get()+base*(H>>scale_shift);su_row[j]=s.su.get()+base*(H>>scale_shift);
+                }
+            }
             for(int c=0;c<H;c+=32) {
                 __m512bh x[M];for(int t=0;t<M;t++)x[t]=(__m512bh)_mm512_loadu_si512(xs[t]+c);
                 for(int j=0;j<R;j++) {
                     size_t base=slot*IN+r+j;
-                    __m512bh a=unpack(s.gate.get()+base*(H>>weight_shift)+(c>>weight_shift),s.sg.get()+base*(H>>scale_shift)+(c>>scale_shift));
-                    __m512bh b=unpack(s.up.get()+base*(H>>weight_shift)+(c>>weight_shift),s.su.get()+base*(H>>scale_shift)+(c>>scale_shift));
+                    __m512bh a=unpack(s.gate.get()+base*(H>>weight_shift)+(c>>weight_shift),sg_row[j]+(c>>scale_shift));
+                    __m512bh b=unpack(s.up.get()+base*(H>>weight_shift)+(c>>weight_shift),su_row[j]+(c>>scale_shift));
                     for(int t=0;t<M;t++) {
                         ag[j][t]=_mm512_dpbf16_ps(ag[j][t],a,x[t]);au[j][t]=_mm512_dpbf16_ps(au[j][t],b,x[t]);
                     }
@@ -1188,14 +1418,26 @@ template<int FMT> class Plan: public PlanBase {
         }
 #endif
         constexpr int R=M<=4?XTIER_DOWN_R4:(M<=XTIER_WIDE_ROWS_M?2:1);
+        alignas(32) uint8_t sd_dec[FMT==1?R:1][FMT==1?1024:1];
+        (void)sd_dec;
         for(int r=begin;r<end;r+=R) {
             __m512 acc[R][M];for(int j=0;j<R;j++)for(int t=0;t<M;t++)acc[j][t]=_mm512_setzero_ps();
+            const uint8_t *sd_row[R];
+            for(int j=0;j<R;j++) {
+                size_t base=slot*HN+r+j;
+                if constexpr(FMT==1) {
+                    if(s2b_active) {
+                        s2b_decode_row(s.sd.get()+base*s2b_d_rstride,s.esc_d.get(),sd_dec[j],I>>5,s2b_d_chunks,s2b_d_cstride);
+                        sd_row[j]=sd_dec[j];
+                    } else sd_row[j]=s.sd.get()+base*(I>>scale_shift);
+                } else sd_row[j]=s.sd.get()+base*(I>>scale_shift);
+            }
             for(int c=0;c<I;c+=32) {
                 __m512bh x[M];
                 for(int t=0;t<M;t++)x[t]=(__m512bh)_mm512_loadu_si512(in_mid+(size_t(group.row)+t)*I+c);
                 for(int j=0;j<R;j++) {
                     size_t base=slot*HN+r+j;
-                    __m512bh w=unpack(s.down.get()+base*(I>>weight_shift)+(c>>weight_shift),s.sd.get()+base*(I>>scale_shift)+(c>>scale_shift));
+                    __m512bh w=unpack(s.down.get()+base*(I>>weight_shift)+(c>>weight_shift),sd_row[j]+(c>>scale_shift));
                     for(int t=0;t<M;t++)acc[j][t]=_mm512_dpbf16_ps(acc[j][t],w,x[t]);
                 }
             }
@@ -1214,8 +1456,20 @@ template<int FMT> class Plan: public PlanBase {
         float *__restrict const out=destination?destination:output;
         float route[M];int token[M];for(int t=0;t<M;t++){route[t]=group.route[t];token[t]=group.token[t];}
         constexpr int R=M<=4?XTIER_DOWN_R4:(M<=XTIER_WIDE_ROWS_M?2:1);
+        alignas(32) uint8_t sd_dec[FMT==1?R:1][FMT==1?1024:1];
+        (void)sd_dec;
         for(int r=begin;r<end;r+=R) {
             __m512 acc[R][M];for(int j=0;j<R;j++)for(int t=0;t<M;t++)acc[j][t]=_mm512_setzero_ps();
+            const uint8_t *sd_row[R];
+            for(int j=0;j<R;j++) {
+                size_t base=slot*HN+r+j;
+                if constexpr(FMT==1) {
+                    if(s2b_active) {
+                        s2b_decode_row(s.sd.get()+base*s2b_d_rstride,s.esc_d.get(),sd_dec[j],I>>5,s2b_d_chunks,s2b_d_cstride);
+                        sd_row[j]=sd_dec[j];
+                    } else sd_row[j]=s.sd.get()+base*(I>>scale_shift);
+                } else sd_row[j]=s.sd.get()+base*(I>>scale_shift);
+            }
             for(int c=0;c<I;c+=32) {
                 __m512 xl[M],xh[M];for(int t=0;t<M;t++) {
                     const float *row=in_mid+(size_t(group.row)+t)*I;
@@ -1225,9 +1479,9 @@ template<int FMT> class Plan: public PlanBase {
                     size_t base=slot*HN+r+j;
                     __m512 lo,hi;
 #if XTIER_DOWN_F32_LUT
-                    unpack_f32(s.down.get()+base*(I>>weight_shift)+(c>>weight_shift),s.sd.get()+base*(I>>scale_shift)+(c>>scale_shift),lo,hi);
+                    unpack_f32(s.down.get()+base*(I>>weight_shift)+(c>>weight_shift),sd_row[j]+(c>>scale_shift),lo,hi);
 #else
-                    asfloat(unpack(s.down.get()+base*(I>>weight_shift)+(c>>weight_shift),s.sd.get()+base*(I>>scale_shift)+(c>>scale_shift)),lo,hi);
+                    asfloat(unpack(s.down.get()+base*(I>>weight_shift)+(c>>weight_shift),sd_row[j]+(c>>scale_shift)),lo,hi);
 #endif
                     for(int t=0;t<M;t++) {
                         acc[j][t]=_mm512_fmadd_ps(lo,xl[t],acc[j][t]);
@@ -1268,6 +1522,9 @@ template<int FMT> class Plan: public PlanBase {
             }
             xf=buffer.data();
         }
+        alignas(32) uint8_t sg_dec[FMT==1?R:1][FMT==1?1024:1];
+        alignas(32) uint8_t su_dec[FMT==1?R:1][FMT==1?1024:1];
+        (void)sg_dec;(void)su_dec;
         for(int r=begin;r<end;r+=R) {
             __m256 ag[R*MT*S],au[R*MT*S];
             for(int q=0;q<R*MT*S;q++){ag[q]=_mm256_setzero_ps();au[q]=_mm256_setzero_ps();}
@@ -1275,7 +1532,17 @@ template<int FMT> class Plan: public PlanBase {
             for(int j=0;j<R;j++) {
                 size_t base=slot*IN+r+j;
                 gw[j]=s.gate.get()+base*(H>>weight_shift);uw[j]=s.up.get()+base*(H>>weight_shift);
-                gs[j]=s.sg.get()+base*(H>>scale_shift);us[j]=s.su.get()+base*(H>>scale_shift);
+                if constexpr(FMT==1) {
+                    if(s2b_active) {
+                        s2b_decode_row(s.sg.get()+base*s2b_g_rstride,s.esc_g.get(),sg_dec[j],H>>5,s2b_g_chunks,s2b_g_cstride);
+                        s2b_decode_row(s.su.get()+base*s2b_g_rstride,s.esc_u.get(),su_dec[j],H>>5,s2b_g_chunks,s2b_g_cstride);
+                        gs[j]=sg_dec[j];us[j]=su_dec[j];
+                    } else {
+                        gs[j]=s.sg.get()+base*(H>>scale_shift);us[j]=s.su.get()+base*(H>>scale_shift);
+                    }
+                } else {
+                    gs[j]=s.sg.get()+base*(H>>scale_shift);us[j]=s.su.get()+base*(H>>scale_shift);
+                }
             }
             for(int c=0;c<H;c+=32) {
                 __m256 x[4];
@@ -1336,10 +1603,21 @@ template<int FMT> class Plan: public PlanBase {
         const float scale=globals2[e];
         float route[MT];int token[MT];const float *rows[MT];
         for(int t=0;t<MT;t++){route[t]=group.route[t0+t];token[t]=group.token[t0+t];rows[t]=mid+(size_t(group.row)+t0+t)*I;}
+        alignas(32) uint8_t sd_dec[FMT==1?R:1][FMT==1?1024:1];
+        (void)sd_dec;
         for(int r=begin;r<end;r+=R) {
             __m256 acc[R*MT*S];for(int q=0;q<R*MT*S;q++)acc[q]=_mm256_setzero_ps();
             const uint8_t *dw[R],*ds[R];
-            for(int j=0;j<R;j++){size_t base=slot*HN+r+j;dw[j]=s.down.get()+base*(I>>weight_shift);ds[j]=s.sd.get()+base*(I>>scale_shift);}
+            for(int j=0;j<R;j++) {
+                size_t base=slot*HN+r+j;
+                dw[j]=s.down.get()+base*(I>>weight_shift);
+                if constexpr(FMT==1) {
+                    if(s2b_active) {
+                        s2b_decode_row(s.sd.get()+base*s2b_d_rstride,s.esc_d.get(),sd_dec[j],I>>5,s2b_d_chunks,s2b_d_cstride);
+                        ds[j]=sd_dec[j];
+                    } else ds[j]=s.sd.get()+base*(I>>scale_shift);
+                } else ds[j]=s.sd.get()+base*(I>>scale_shift);
+            }
             for(int c=0;c<I;c+=32) {
                 for(int j=0;j<R;j++) {
                     __m256 w[4];unpack32(dw[j]+(c>>weight_shift),ds[j]+(c>>scale_shift),w);
@@ -1516,16 +1794,18 @@ template<int FMT> class Plan: public PlanBase {
         };
 #endif
         size_t rows=phase==1?I/nodes:H/nodes,begin=rows*lane/lanes,end=rows*(lane+1)/lanes;
+        const size_t sg_w=s2b_active?size_t(s2b_g_rstride):(H>>scale_shift);
+        const size_t sd_w=s2b_active?size_t(s2b_d_rstride):(I>>scale_shift);
         for(int g=0;g<groups_n;g++) {
             size_t e=groups[g].slot;
             if(phase==1) {
                 stream(s.gate.get()+(e*rows+begin)*(H>>weight_shift),(end-begin)*(H>>weight_shift));
                 stream(s.up.get()+(e*rows+begin)*(H>>weight_shift),(end-begin)*(H>>weight_shift));
-                stream(s.sg.get()+(e*rows+begin)*(H>>scale_shift),(end-begin)*(H>>scale_shift));
-                stream(s.su.get()+(e*rows+begin)*(H>>scale_shift),(end-begin)*(H>>scale_shift));
+                stream(s.sg.get()+(e*rows+begin)*sg_w,(end-begin)*sg_w);
+                stream(s.su.get()+(e*rows+begin)*sg_w,(end-begin)*sg_w);
             } else {
                 stream(s.down.get()+(e*rows+begin)*(I>>weight_shift),(end-begin)*(I>>weight_shift));
-                stream(s.sd.get()+(e*rows+begin)*(I>>scale_shift),(end-begin)*(I>>scale_shift));
+                stream(s.sd.get()+(e*rows+begin)*sd_w,(end-begin)*sd_w);
             }
         }
 #if XTIER_AVX512
@@ -1537,7 +1817,9 @@ template<int FMT> class Plan: public PlanBase {
     void prestash_worker(int node,int lane,int lanes) {
         const size_t H=hidden,I=inter,IN=I/nodes,HN=H/nodes;
         const auto &s=shards[node];
-        const size_t sizes[6]={IN*(H>>weight_shift),IN*(H>>weight_shift),IN*(H>>scale_shift),IN*(H>>scale_shift),HN*(I>>weight_shift),HN*(I>>scale_shift)};
+        const size_t sg_w=s2b_active?size_t(s2b_g_rstride):(H>>scale_shift);
+        const size_t sd_w=s2b_active?size_t(s2b_d_rstride):(I>>scale_shift);
+        const size_t sizes[6]={IN*(H>>weight_shift),IN*(H>>weight_shift),IN*sg_w,IN*sg_w,HN*(I>>weight_shift),HN*sd_w};
         const uint8_t *base[6]={s.gate.get(),s.up.get(),s.sg.get(),s.su.get(),s.down.get(),s.sd.get()};
         constexpr size_t STRIPE=8192;
 #if XTIER_AVX512
@@ -1589,9 +1871,38 @@ done_prestash:
         long long sink=_mm256_extract_epi64(acc,0)+_mm256_extract_epi64(acc,3);asm volatile("" : : "r"(sink) : "memory");
 #endif
     }
+    void compress_shard(int node) {
+        if constexpr(FMT==1) {
+            const size_t H=hidden,I=inter,IN=I/nodes,HN=H/nodes,S=size_t(slots);
+            const int mem=topology().memory[node];
+            auto &sh=shards[node];
+            const size_t g_rows=S*IN,d_rows=S*HN;
+            const int g_m=int(H>>5),d_m=int(I>>5);
+            Bytes nsg=alloc(g_rows*size_t(s2b_g_rstride)+64,mem);
+            Bytes nsu=alloc(g_rows*size_t(s2b_g_rstride)+64,mem);
+            Bytes nsd=alloc(d_rows*size_t(s2b_d_rstride)+64,mem);
+            std::vector<uint8_t> eg,eu,ed;
+            for(size_t r=0;r<g_rows;r++) {
+                s2b_encode_row(sh.sg.get()+r*size_t(g_m),g_m,s2b_g_chunks,s2b_g_cstride,nsg.get()+r*size_t(s2b_g_rstride),eg);
+                s2b_encode_row(sh.su.get()+r*size_t(g_m),g_m,s2b_g_chunks,s2b_g_cstride,nsu.get()+r*size_t(s2b_g_rstride),eu);
+            }
+            for(size_t r=0;r<d_rows;r++) {
+                s2b_encode_row(sh.sd.get()+r*size_t(d_m),d_m,s2b_d_chunks,s2b_d_cstride,nsd.get()+r*size_t(s2b_d_rstride),ed);
+            }
+            auto store_esc=[&](const std::vector<uint8_t> &v) -> Bytes {
+                if(v.empty())return Bytes(nullptr,Free{0});
+                Bytes b=alloc(v.size()+64,mem);
+                std::memcpy(b.get(),v.data(),v.size());
+                return b;
+            };
+            sh.esc_g=store_esc(eg);sh.esc_u=store_esc(eu);sh.esc_d=store_esc(ed);
+            sh.sg=std::move(nsg);sh.su=std::move(nsu);sh.sd=std::move(nsd);
+        }
+    }
     void task(int node,int lane,int lanes) {
         if(phase==0) {if(lane==0&&source13)initialize_shard(node);return;}   // no sources: the caller fills them
         if(phase==3) {prestash_worker(node,lane,lanes);return;}
+        if(phase==4) {if(lane==0)compress_shard(node);return;}
         if(read_only){read_rows(node,lane,lanes);return;}
         if(hidden==2560&&inter==640)run<2560,640>(node,lane,lanes);        // Qwen3.8 Flash Next
         else if(hidden==5120&&inter==2304)run<5120,2304>(node,lane,lanes); // DeepSeek V4.1 Flash
@@ -1820,7 +2131,7 @@ public:
         int failed=0;
         for(int node=0;node<nodes;node++) {
             auto &s=shards[node];
-            Bytes *all[6]={&s.gate,&s.up,&s.sg,&s.su,&s.down,&s.sd};
+            Bytes *all[9]={&s.gate,&s.up,&s.sg,&s.su,&s.down,&s.sd,&s.esc_g,&s.esc_u,&s.esc_d};
             unsigned long mask=1ul<<topology().memory[node];
             for(auto *b:all) {
                 void *p=b->get();size_t n=b->get_deleter().size;
@@ -2011,16 +2322,207 @@ public:
     int slot_pieces(int slot,int node,void **pointers,size_t *bytes) const override {
         if(slot<0||slot>=slots||node<0||node>=nodes)return -1;
         const size_t H=hidden,I=inter,IN=I/nodes,HN=H/nodes,S=size_t(slot);const auto &s=shards[node];
+        const size_t sg_w=s2b_active?size_t(s2b_g_rstride):(H>>scale_shift);
+        const size_t sd_w=s2b_active?size_t(s2b_d_rstride):(I>>scale_shift);
         uint8_t *base[6]={s.gate.get(),s.up.get(),s.sg.get(),s.su.get(),s.down.get(),s.sd.get()};
-        const size_t sizes[6]={IN*(H>>weight_shift),IN*(H>>weight_shift),IN*(H>>scale_shift),IN*(H>>scale_shift),HN*(I>>weight_shift),HN*(I>>scale_shift)};
+        const size_t sizes[6]={IN*(H>>weight_shift),IN*(H>>weight_shift),IN*sg_w,IN*sg_w,HN*(I>>weight_shift),HN*sd_w};
         for(int j=0;j<6;j++){pointers[j]=base[j]+S*sizes[j];bytes[j]=sizes[j];}
         return 0;
     }
-    void shard(int node,void **pointers,size_t *bytes) const {
+    void shard(int node,void **pointers,size_t *bytes) const override {
         const size_t E=slots,H=hidden,I=inter,IN=I/nodes,HN=H/nodes;const auto &s=shards[node];
+        const size_t sg_w=s2b_active?size_t(s2b_g_rstride):(H>>scale_shift);
+        const size_t sd_w=s2b_active?size_t(s2b_d_rstride):(I>>scale_shift);
         const Bytes *all[6]={&s.gate,&s.up,&s.sg,&s.su,&s.down,&s.sd};
-        size_t sizes[6]={E*IN*(H>>weight_shift),E*IN*(H>>weight_shift),E*IN*(H>>scale_shift),E*IN*(H>>scale_shift),E*HN*(I>>weight_shift),E*HN*(I>>scale_shift)};
+        size_t sizes[6]={E*IN*(H>>weight_shift),E*IN*(H>>weight_shift),E*IN*sg_w,E*IN*sg_w,E*HN*(I>>weight_shift),E*HN*sd_w};
         for(int j=0;j<6;j++){pointers[j]=all[j]->get();bytes[j]=sizes[j];}
+    }
+    int compress_scales() override {
+        if constexpr(FMT!=1)return 1;
+        if(slots!=experts||cold_store)return 1;
+        if(s2b_active)return 0;
+        std::unique_lock<std::mutex> guard(call_lock,std::try_to_lock);
+        if(!guard.owns_lock())return -3;
+        if(s2b_active)return 0;
+        const int g_m=hidden>>5,d_m=inter>>5;
+        s2b_g_chunks=s2b_nchunks(g_m);s2b_g_cstride=s2b_cstride(g_m);s2b_g_rstride=s2b_g_chunks*s2b_g_cstride;
+        s2b_d_chunks=s2b_nchunks(d_m);s2b_d_cstride=s2b_cstride(d_m);s2b_d_rstride=s2b_d_chunks*s2b_d_cstride;
+        std::lock_guard<std::mutex> shared_lock(pool->call_lock);
+        dispatch(4,false);
+        s2b_active=true;
+        return 0;
+    }
+    int scales_compressed() const override {return s2b_active?1:0;}
+    int scale_group() const override {return 1<<scale_shift;}
+    int decode_scales(int slot,int node,int piece,uint8_t *dst,size_t dst_bytes) const override {
+        if(!dst||slot<0||slot>=slots||node<0||node>=nodes)return -1;
+        const size_t H=hidden,I=inter,IN=I/nodes,HN=H/nodes;
+        const auto &sh=shards[node];
+        if(piece==2||piece==3) {
+            const size_t M=H>>scale_shift,need=IN*M;
+            if(dst_bytes<need)return -1;
+            const uint8_t *src=(piece==2)?sh.sg.get():sh.su.get();
+            const uint8_t *esc=(piece==2)?sh.esc_g.get():sh.esc_u.get();
+            if(!s2b_active) {
+                std::memcpy(dst,src+size_t(slot)*need,need);
+            } else {
+                const size_t base=size_t(slot)*IN;
+                for(size_t r=0;r<IN;r++)
+                    s2b_decode_row(src+(base+r)*size_t(s2b_g_rstride),esc,dst+r*M,int(M),s2b_g_chunks,s2b_g_cstride);
+            }
+            return 0;
+        }
+        if(piece==5) {
+            const size_t M=I>>scale_shift,need=HN*M;
+            if(dst_bytes<need)return -1;
+            if(!s2b_active) {
+                std::memcpy(dst,sh.sd.get()+size_t(slot)*need,need);
+            } else {
+                const size_t base=size_t(slot)*HN;
+                for(size_t r=0;r<HN;r++)
+                    s2b_decode_row(sh.sd.get()+(base+r)*size_t(s2b_d_rstride),sh.esc_d.get(),dst+r*M,int(M),s2b_d_chunks,s2b_d_cstride);
+            }
+            return 0;
+        }
+        return -1;
+    }
+    int pack_chunk(int e0,int e1,int up_first,int interleave_scales,
+                   uint8_t *dst_w13,uint8_t *dst_w2,uint8_t *dst_s13,uint8_t *dst_s2) const override {
+        if(e0<0||e1>experts||e0>e1)return -1;
+        const int count=e1-e0;
+        if(count==0)return 0;
+        const int H=hidden,I=inter,IN=I/nodes,HN=H/nodes;
+        const int gw_w=H>>weight_shift,dw_w=I>>weight_shift;
+        const int gs_w=H>>scale_shift,ds_w=I>>scale_shift;
+        if(interleave_scales) {
+            if(dst_s13&&((2*I)%128!=0||(gs_w%4)!=0))return -1;
+            if(dst_s2&&((H%128)!=0||(ds_w%4)!=0))return -1;
+        }
+        for(int idx=0;idx<count;idx++)if(slot_of[e0+idx]<0)return -1;
+        const size_t w13_e=size_t(2*I)*size_t(gw_w),w2_e=size_t(H)*size_t(dw_w);
+        const size_t s13_e=size_t(2*I)*size_t(gs_w),s2_e=size_t(H)*size_t(ds_w);
+        const bool split_scale=(!dst_w13&&!dst_w2&&dst_s13&&dst_s2);
+        const int n_tasks=split_scale?(count*2):count;
+        pack_pool().run(n_tasks,[&](int task) {
+            const int idx=split_scale?(task>>1):task;
+            const bool do_s13=dst_s13&&(!split_scale||((task&1)==0));
+            const bool do_s2=dst_s2&&(!split_scale||((task&1)==1));
+            const size_t sl=size_t(slot_of[e0+idx]);
+            if(dst_w13) {
+                uint8_t *out=dst_w13+size_t(idx)*w13_e;
+                const int g0=up_first?I:0,u0=up_first?0:I;
+                for(int n=0;n<nodes;n++) {
+                    const auto &sh=shards[n];
+                    const size_t nb=size_t(IN)*size_t(gw_w);
+                    std::memcpy(out+size_t(g0+n*IN)*size_t(gw_w),sh.gate.get()+sl*nb,nb);
+                    std::memcpy(out+size_t(u0+n*IN)*size_t(gw_w),sh.up.get()+sl*nb,nb);
+                }
+            }
+            if(dst_w2) {
+                uint8_t *out=dst_w2+size_t(idx)*w2_e;
+                for(int n=0;n<nodes;n++) {
+                    const auto &sh=shards[n];
+                    const size_t nb=size_t(HN)*size_t(dw_w);
+                    std::memcpy(out+size_t(n*HN)*size_t(dw_w),sh.down.get()+sl*nb,nb);
+                }
+            }
+            if(do_s13) {
+                uint8_t *out=dst_s13+size_t(idx)*s13_e;
+                if(interleave_scales&&gs_w<=512) {
+                    alignas(64) uint8_t tile[128*512];
+                    const int total_r=2*I;
+                    for(int r0=0;r0<total_r;r0+=128) {
+                        for(int dr=0;dr<128;dr++) {
+                            const int gr=r0+dr;
+                            const bool is_up=up_first?(gr<I):(gr>=I);
+                            const int lr=gr<I?gr:(gr-I);
+                            const int n=lr/IN,r=lr-n*IN;
+                            const auto &sh=shards[n];
+                            const size_t row_idx=sl*size_t(IN)+size_t(r);
+                            uint8_t *dst_r=tile+size_t(dr)*size_t(gs_w);
+                            if(s2b_active) {
+                                const uint8_t *sp=(is_up?sh.su.get():sh.sg.get())+row_idx*size_t(s2b_g_rstride);
+                                const uint8_t *ep=is_up?sh.esc_u.get():sh.esc_g.get();
+                                s2b_decode_row(sp,ep,dst_r,gs_w,s2b_g_chunks,s2b_g_cstride);
+                            } else {
+                                const uint8_t *sp=(is_up?sh.su.get():sh.sg.get())+row_idx*size_t(gs_w);
+                                std::memcpy(dst_r,sp,size_t(gs_w));
+                            }
+                        }
+                        pack_swizzle_128x4_block(tile,out+size_t(r0)*size_t(gs_w),gs_w);
+                    }
+                } else {
+                    alignas(32) uint8_t tmp[1024];
+                    const int g0=up_first?I:0,u0=up_first?0:I;
+                    for(int n=0;n<nodes;n++) {
+                        const auto &sh=shards[n];
+                        const size_t base=sl*size_t(IN);
+                        for(int r=0;r<IN;r++) {
+                            const uint8_t *pg,*pu;
+                            if(s2b_active) {
+                                s2b_decode_row(sh.sg.get()+(base+size_t(r))*size_t(s2b_g_rstride),sh.esc_g.get(),tmp,gs_w,s2b_g_chunks,s2b_g_cstride);
+                                pg=tmp;
+                                if(interleave_scales)scatter_swizzle_128x4_row(pg,out,g0+n*IN+r,gs_w);
+                                else std::memcpy(out+size_t(g0+n*IN+r)*size_t(gs_w),pg,size_t(gs_w));
+                                s2b_decode_row(sh.su.get()+(base+size_t(r))*size_t(s2b_g_rstride),sh.esc_u.get(),tmp,gs_w,s2b_g_chunks,s2b_g_cstride);
+                                pu=tmp;
+                                if(interleave_scales)scatter_swizzle_128x4_row(pu,out,u0+n*IN+r,gs_w);
+                                else std::memcpy(out+size_t(u0+n*IN+r)*size_t(gs_w),pu,size_t(gs_w));
+                            } else {
+                                pg=sh.sg.get()+(base+size_t(r))*size_t(gs_w);
+                                pu=sh.su.get()+(base+size_t(r))*size_t(gs_w);
+                                if(interleave_scales) {
+                                    scatter_swizzle_128x4_row(pg,out,g0+n*IN+r,gs_w);
+                                    scatter_swizzle_128x4_row(pu,out,u0+n*IN+r,gs_w);
+                                } else {
+                                    std::memcpy(out+size_t(g0+n*IN+r)*size_t(gs_w),pg,size_t(gs_w));
+                                    std::memcpy(out+size_t(u0+n*IN+r)*size_t(gs_w),pu,size_t(gs_w));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if(do_s2) {
+                uint8_t *out=dst_s2+size_t(idx)*s2_e;
+                if(interleave_scales&&ds_w<=512) {
+                    alignas(64) uint8_t tile[128*512];
+                    for(int r0=0;r0<H;r0+=128) {
+                        for(int dr=0;dr<128;dr++) {
+                            const int gr=r0+dr;
+                            const int n=gr/HN,r=gr-n*HN;
+                            const auto &sh=shards[n];
+                            const size_t row_idx=sl*size_t(HN)+size_t(r);
+                            uint8_t *dst_r=tile+size_t(dr)*size_t(ds_w);
+                            if(s2b_active) {
+                                s2b_decode_row(sh.sd.get()+row_idx*size_t(s2b_d_rstride),sh.esc_d.get(),dst_r,ds_w,s2b_d_chunks,s2b_d_cstride);
+                            } else {
+                                std::memcpy(dst_r,sh.sd.get()+row_idx*size_t(ds_w),size_t(ds_w));
+                            }
+                        }
+                        pack_swizzle_128x4_block(tile,out+size_t(r0)*size_t(ds_w),ds_w);
+                    }
+                } else {
+                    alignas(32) uint8_t tmp[1024];
+                    for(int n=0;n<nodes;n++) {
+                        const auto &sh=shards[n];
+                        const size_t base=sl*size_t(HN);
+                        for(int r=0;r<HN;r++) {
+                            const uint8_t *pd;
+                            if(s2b_active) {
+                                s2b_decode_row(sh.sd.get()+(base+size_t(r))*size_t(s2b_d_rstride),sh.esc_d.get(),tmp,ds_w,s2b_d_chunks,s2b_d_cstride);
+                                pd=tmp;
+                            } else {
+                                pd=sh.sd.get()+(base+size_t(r))*size_t(ds_w);
+                            }
+                            if(interleave_scales)scatter_swizzle_128x4_row(pd,out,n*HN+r,ds_w);
+                            else std::memcpy(out+size_t(n*HN+r)*size_t(ds_w),pd,size_t(ds_w));
+                        }
+                    }
+                }
+            }
+        });
+        return 0;
     }
 };
 thread_local std::string last_error;
@@ -2161,6 +2663,35 @@ int XTIER_API(xtier_localize)(void *plan) {
 int XTIER_API(xtier_shard)(void *plan,int node,void **pointers,size_t *bytes) {
     if(!plan||node<0||node>=static_cast<Handle*>(plan)->plan->node_count()||!pointers||!bytes){last_error="Invalid shard query";return -1;}
     static_cast<Handle*>(plan)->plan->shard(node,pointers,bytes);return 0;
+}
+int XTIER_API(xtier_compress_scales)(void *plan) {
+    try {
+        if(!plan)throw std::runtime_error("Null plan");
+        return static_cast<Handle*>(plan)->plan->compress_scales();
+    }catch(const std::exception &e){last_error=e.what();return -1;}
+}
+int XTIER_API(xtier_scales_compressed)(void *plan) {
+    if(!plan){last_error="Null plan";return -1;}
+    return static_cast<Handle*>(plan)->plan->scales_compressed();
+}
+int XTIER_API(xtier_scale_group)(void *plan) {
+    if(!plan){last_error="Null plan";return -1;}
+    return static_cast<Handle*>(plan)->plan->scale_group();
+}
+int XTIER_API(xtier_decode_scales)(void *plan,int slot,int node,int piece,uint8_t *dst,size_t dst_bytes) {
+    if(!plan||!dst){last_error="Invalid decode_scales arguments";return -1;}
+    int rc=static_cast<Handle*>(plan)->plan->decode_scales(slot,node,piece,dst,dst_bytes);
+    if(rc<0)last_error="Invalid slot, node, piece or buffer size";
+    return rc;
+}
+int XTIER_API(xtier_pack_chunk)(void *plan,int e0,int e1,int up_first,int interleave_scales,
+                                uint8_t *dst_w13,uint8_t *dst_w2,uint8_t *dst_s13,uint8_t *dst_s2) {
+    try {
+        if(!plan)throw std::runtime_error("Null plan");
+        int rc=static_cast<Handle*>(plan)->plan->pack_chunk(e0,e1,up_first,interleave_scales,dst_w13,dst_w2,dst_s13,dst_s2);
+        if(rc<0)last_error="Invalid pack_chunk arguments or alignment";
+        return rc;
+    }catch(const std::exception &e){last_error=e.what();return -1;}
 }
 int XTIER_API(xtier_nodes)(void *plan) {
     if(!plan){last_error="Null plan";return -1;}

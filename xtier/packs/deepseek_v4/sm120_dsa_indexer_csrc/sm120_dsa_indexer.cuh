@@ -491,6 +491,9 @@ struct ScoreParams {
   // contiguous share of all tiles (stream-K), so no wave is left partly idle.
   const int32_t* tile_prefix;  // [num_qblocks]
   int num_qblocks;
+  // Optional certified live tile list for Mode::kScan: [num_qblocks, live_stride].
+  const uint16_t* live_tiles;
+  int live_stride;
   // EXACT
   ExactState* xs;  // [T]
   // Fused tails (cooperative launches): after a grid barrier, SAMPLE computes
@@ -2124,7 +2127,13 @@ __global__ void __launch_bounds__(kNumWsThreads, 1)
               }
             } else {
               mbar_expect_tx(full_k + st, L::kKBytes + kBlockKV * 4);
-              const int key0 = base + (tile_begin + i) * kBlockKV;
+              const int tidx = (kMode == Mode::kScan && p.live_tiles != nullptr)
+                                   ? static_cast<int>(__ldg(
+                                         p.live_tiles +
+                                         static_cast<int64_t>(row0 / kBlockQ) * p.live_stride +
+                                         tile_begin + i))
+                                   : (tile_begin + i);
+              const int key0 = base + tidx * kBlockKV;
               tma_load_2d(smem + L::kKOff + st * L::kKBytes, &tmap_k, full_k + st, 0, key0);
               tma_load_2d(smem + L::kScaleOff + st * kBlockKV * 4, &tmap_ks, full_k + st, key0, 0);
             }
@@ -2355,7 +2364,13 @@ __global__ void __launch_bounds__(kNumWsThreads, 1)
           const float* sks =
               reinterpret_cast<const float*>(smem + L::kScaleOff + st * kBlockKV * 4);
           if constexpr (kMode != Mode::kSample) {
-            key_base = base + (tile_begin + i) * kBlockKV + warp * 16;
+            const int tidx = (kMode == Mode::kScan && p.live_tiles != nullptr)
+                                 ? static_cast<int>(__ldg(
+                                       p.live_tiles +
+                                       static_cast<int64_t>(row0 / kBlockQ) * p.live_stride +
+                                       tile_begin + i))
+                                 : (tile_begin + i);
+            key_base = base + tidx * kBlockKV + warp * 16;
             if constexpr (kFp4) {
               ksf = reinterpret_cast<const uint32_t*>(sks)[warp * 16 + g + (t4 & 1) * 8];
             } else {

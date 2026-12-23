@@ -26,9 +26,14 @@
 #include <sys/syscall.h>
 #include <thread>
 #include <time.h>
+#include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
+#ifdef XTIER_HAS_URING
+#include <liburing.h>
+#endif
 
 #define XTIER_API extern "C" __attribute__((visibility("default")))
 
@@ -194,9 +199,528 @@ struct IoPool {
   }
 };
 
+struct PagePiece {
+  uint64_t page_key;   // (uint64_t(file) << 52) | (base >> 12)
+  uint8_t *dst;
+  uint16_t delta;
+  uint16_t take;
+  bool operator<(const PagePiece &o) const { return page_key < o.page_key; }
+};
+
 static IoPool &io_pool() {
   static IoPool *pool = new IoPool();   // never destroyed: the threads are detached
   return *pool;
+}
+
+#ifdef XTIER_HAS_URING
+// Multi-ring io_uring zero-copy READ_FIXED + IOSQE_FIXED_FILE reader pool:
+// - 4 dedicated worker rings by default (XTIER_ROWS_URING_RINGS, 1..8), each initialized on its own thread with
+//   COOP_TASKRUN | SINGLE_ISSUER | DEFER_TASKRUN and pinned to idle SMT siblings on 128-T NPS4 hosts.
+// - Shares ONE 64 MiB (kBatchPages * kPage) page-aligned DMA buffer partitioned into disjoint per-ring registered
+//   READ_FIXED slices (64 MiB total RLIMIT_MEMLOCK across all rings, ZERO extra memcpy!).
+// - Registers open file descriptors via io_uring_register_files_sparse (64 slots) to eliminate fget/fput atomic
+//   contention across rings, with synchronous unregister before close() in destroy().
+// - Coalesces sorted contiguous 4 KiB pages on the same fd into up to 64 KiB (16-page) extents within each ring's slice.
+// - Small decode batches (<= 64 pages) run on Ring 0 in a single submit_and_wait syscall (~75 us vs ~120 us pread).
+// - Automatically falls back to IoPool (pread) if disabled (XTIER_ROWS_URING=0) or unsupported by kernel/memlock.
+struct UringPool {
+  static constexpr size_t kMaxExtentPages = 16;   // up to 64 KiB coalesced O_DIRECT read
+  static constexpr size_t kRingDepth = 256;
+  static constexpr size_t kFixedFiles = 64;
+
+  struct Extent {
+    int fd;
+    int file_slot;   // >= 0: registered IOSQE_FIXED_FILE slot, -1: raw fd
+    uint64_t offset;
+    size_t first_page;
+    uint32_t n_pages;
+    uint32_t min_req;
+  };
+
+  struct Ring {
+    io_uring ring{};
+    uint8_t *slice_base = nullptr;
+    size_t slice_bytes = 0;
+    bool ring_ready = false;
+    bool has_fixed_buf = false;
+    bool has_fixed_files = false;
+    int cpu = -1;
+    int local_fds[kFixedFiles];
+    uint64_t seen_file_gen = 0;
+
+    std::mutex m;
+    std::condition_variable cv;
+    uint64_t gen = 0;
+    std::atomic<uint64_t> gen_atomic{0};
+    bool sync_files_only = false;
+    const int *target_fds = nullptr;
+    uint64_t target_file_gen = 0;
+    const Extent *extents = nullptr;
+    size_t lo = 0, hi = 0;
+    uint8_t *pages = nullptr;
+    const PagePiece *pieces = nullptr;
+    const size_t *u_bounds = nullptr;
+    std::atomic<bool> *failed = nullptr;
+    std::atomic<size_t> *done_count = nullptr;
+    std::mutex *done_m = nullptr;
+    std::condition_variable *done_cv = nullptr;
+
+    Ring() { std::fill(std::begin(local_fds), std::end(local_fds), -1); }
+  };
+
+  std::mutex job_lock;
+  uint8_t *shared_buf = nullptr;
+  size_t slice_pages = kBatchPages;
+  Ring *caller_ring = nullptr;   // executes small decode batches (<=64 pages) directly on calling thread (0 wakeup!)
+  std::vector<Ring *> rings;
+  int target_fds[kFixedFiles];
+  uint64_t file_gen = 0;
+  bool available = false;
+
+  static std::vector<int> parse_cpus(size_t n_rings) {
+    std::vector<int> out;
+    const char *env = std::getenv("XTIER_ROWS_URING_CPUS");
+    if (env && *env) {
+      const char *p = env;
+      while (*p) {
+        char *end = nullptr;
+        long c = std::strtol(p, &end, 10);
+        if (end == p) break;
+        if (c >= 0 && c < CPU_SETSIZE) out.push_back(int(c));
+        p = (*end == ',') ? (end + 1) : end;
+      }
+      return out;
+    }
+    const long nproc = sysconf(_SC_NPROCESSORS_ONLN);
+    if (nproc == 128) {
+      cpu_set_t allowed;
+      CPU_ZERO(&allowed);
+      if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+        static constexpr int kIdleSmt[8] = {126, 127, 118, 119, 110, 111, 70, 71};
+        for (int c : kIdleSmt) {
+          if (CPU_ISSET(c, &allowed)) out.push_back(c);
+          if (out.size() >= n_rings) break;
+        }
+      }
+    }
+    return out;
+  }
+
+  static void pin_current_thread(int cpu) {
+    if (cpu < 0 || cpu >= CPU_SETSIZE) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+  }
+
+  static bool pread_extent(const Extent &e, uint8_t *dst) {
+    const size_t total = size_t(e.n_pages) * kPage;
+    size_t off = 0;
+    while (off < e.min_req) {
+      ssize_t got;
+      do { got = pread(e.fd, dst + off, total - off, e.offset + off); } while (got < 0 && errno == EINTR);
+      if (got <= 0) return false;
+      off += size_t(got);
+      if (off >= total) break;
+    }
+    return off >= e.min_req;
+  }
+
+  static bool init_one_ring(Ring &r, bool single_issuer = true) {
+    io_uring_params params{};
+    params.flags = IORING_SETUP_CQSIZE;
+    params.cq_entries = kRingDepth * 2;
+#ifdef IORING_SETUP_COOP_TASKRUN
+    params.flags |= IORING_SETUP_COOP_TASKRUN;
+#endif
+#ifdef IORING_SETUP_SINGLE_ISSUER
+    if (single_issuer) params.flags |= IORING_SETUP_SINGLE_ISSUER;
+#else
+    (void)single_issuer;
+#endif
+#ifdef IORING_SETUP_DEFER_TASKRUN
+    if (single_issuer) params.flags |= IORING_SETUP_DEFER_TASKRUN;
+#endif
+    if (io_uring_queue_init_params(kRingDepth, &r.ring, &params) != 0) {
+      if (io_uring_queue_init(kRingDepth, &r.ring, 0) != 0) return false;
+    }
+    r.ring_ready = true;
+    iovec iov{r.slice_base, r.slice_bytes};
+    if (io_uring_register_buffers(&r.ring, &iov, 1) == 0) {
+      r.has_fixed_buf = true;
+    }
+    if (io_uring_register_files_sparse(&r.ring, unsigned(kFixedFiles)) == 0) {
+      r.has_fixed_files = true;
+    }
+    return true;
+  }
+
+  static void sync_ring_files(Ring &r, const int *target, uint64_t gen) {
+    if (!r.has_fixed_files || r.seen_file_gen == gen) return;
+    for (size_t i = 0; i < kFixedFiles; ++i) {
+      if (r.local_fds[i] != target[i]) {
+        int val = target[i];
+        if (io_uring_register_files_update(&r.ring, unsigned(i), &val, 1) == 1) {
+          r.local_fds[i] = val;
+        }
+      }
+    }
+    r.seen_file_gen = gen;
+  }
+
+  static inline void scatter_extent(const Extent &e, const uint8_t *pages, const PagePiece *pieces,
+                                    const size_t *u_bounds) {
+    if (!pieces || !u_bounds) return;
+    for (uint32_t k = 0; k < e.n_pages; ++k) {
+      const size_t b = e.first_page + k;
+      const uint8_t *page_ptr = pages + b * kPage;
+      const size_t p0 = u_bounds[b], p1 = u_bounds[b + 1];
+      for (size_t pi = p0; pi < p1; ++pi) {
+        std::memcpy(pieces[pi].dst, page_ptr + pieces[pi].delta, pieces[pi].take);
+      }
+    }
+  }
+
+  static bool run_ring_slice(Ring &r, const Extent *extents, size_t lo, size_t hi, uint8_t *pages,
+                             const PagePiece *pieces = nullptr, const size_t *u_bounds = nullptr) {
+    if (lo >= hi) return true;
+    const bool use_fixed_buf = r.has_fixed_buf && (pages == r.slice_base - (extents[lo].first_page * kPage -
+                                                   size_t((pages + extents[lo].first_page * kPage) - r.slice_base)));
+    (void)use_fixed_buf;
+    size_t next = lo;
+    size_t inflight = 0;
+    bool ok = true;
+
+    while (next < hi || inflight > 0) {
+      while (next < hi && inflight < kRingDepth) {
+        io_uring_sqe *sqe = io_uring_get_sqe(&r.ring);
+        if (!sqe) break;
+        const Extent &e = extents[next];
+        uint8_t *dst = pages + e.first_page * kPage;
+        const unsigned nbytes = unsigned(e.n_pages) * unsigned(kPage);
+        const bool in_slice = r.has_fixed_buf && (dst >= r.slice_base) && (dst + nbytes <= r.slice_base + r.slice_bytes);
+        const bool fixed_f = r.has_fixed_files && (e.file_slot >= 0) && (r.local_fds[e.file_slot] == e.fd);
+        const int fd_arg = fixed_f ? e.file_slot : e.fd;
+        if (in_slice) {
+          io_uring_prep_read_fixed(sqe, fd_arg, dst, nbytes, e.offset, 0);
+        } else {
+          io_uring_prep_read(sqe, fd_arg, dst, nbytes, e.offset);
+        }
+        if (fixed_f) sqe->flags |= IOSQE_FIXED_FILE;
+        io_uring_sqe_set_data64(sqe, uint64_t(next));
+        ++next;
+        ++inflight;
+      }
+
+      const unsigned wait_nr = (next >= hi)
+          ? unsigned(inflight)
+          : unsigned(std::min<size_t>(inflight, 64));
+      int ret;
+      do {
+        ret = io_uring_submit_and_wait(&r.ring, wait_nr);
+      } while (ret == -EINTR);
+      if (ret < 0 && ret != -EAGAIN) {
+        ok = false;
+        while (inflight > 0) {
+          io_uring_cqe *cqe = nullptr;
+          if (io_uring_wait_cqe(&r.ring, &cqe) == 0 && cqe) {
+            io_uring_cqe_seen(&r.ring, cqe);
+            --inflight;
+          } else {
+            break;
+          }
+        }
+        return false;
+      }
+
+      unsigned head = 0;
+      unsigned seen = 0;
+      io_uring_cqe *cqe = nullptr;
+      io_uring_for_each_cqe(&r.ring, head, cqe) {
+        const size_t idx = size_t(io_uring_cqe_get_data64(cqe));
+        const int res = cqe->res;
+        const Extent &e = extents[idx];
+        if (res < 0 || size_t(res) < e.min_req) {
+          if (!pread_extent(e, pages + e.first_page * kPage)) ok = false;
+        }
+        if (ok) scatter_extent(e, pages, pieces, u_bounds);
+        --inflight;
+        ++seen;
+      }
+      if (seen) io_uring_cq_advance(&r.ring, seen);
+    }
+    return ok;
+  }
+
+  static void worker_loop(Ring *r, std::atomic<int> *init_state) {
+    if (r->cpu >= 0) pin_current_thread(r->cpu);
+    std::memset(r->slice_base, 0, r->slice_bytes);
+    const bool ready = init_one_ring(*r);
+    init_state->store(ready ? 1 : -1, std::memory_order_release);
+    if (!ready) return;
+
+    uint64_t seen = 0;
+    for (;;) {
+      bool sync_only = false;
+      const int *tfds = nullptr;
+      uint64_t fgen = 0;
+      const Extent *extents = nullptr;
+      size_t lo = 0, hi = 0;
+      uint8_t *pages = nullptr;
+      const PagePiece *pieces = nullptr;
+      const size_t *u_bounds = nullptr;
+      std::atomic<bool> *failed = nullptr;
+      std::atomic<size_t> *done_count = nullptr;
+      std::mutex *done_m = nullptr;
+      std::condition_variable *done_cv = nullptr;
+      // Brief adaptive spin (~250 us) to catch back-to-back prefill rounds without paying C2 wakeup latency.
+      for (int sp = 0; sp < 8000 && r->gen_atomic.load(std::memory_order_acquire) == seen; ++sp) {
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_pause();
+#endif
+      }
+      {
+        std::unique_lock<std::mutex> lk(r->m);
+        r->cv.wait(lk, [&] { return r->gen != seen; });
+        seen = r->gen;
+        sync_only = r->sync_files_only;
+        tfds = r->target_fds; fgen = r->target_file_gen;
+        extents = r->extents; lo = r->lo; hi = r->hi; pages = r->pages; pieces = r->pieces; u_bounds = r->u_bounds;
+        failed = r->failed; done_count = r->done_count; done_m = r->done_m; done_cv = r->done_cv;
+      }
+      if (tfds) sync_ring_files(*r, tfds, fgen);
+      if (!sync_only && !run_ring_slice(*r, extents, lo, hi, pages, pieces, u_bounds)) {
+        failed->store(true, std::memory_order_relaxed);
+      }
+      if (done_count->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        std::lock_guard<std::mutex> dlk(*done_m);
+        done_cv->notify_one();
+      }
+    }
+  }
+
+  UringPool() {
+    std::fill(std::begin(target_fds), std::end(target_fds), -1);
+    const char *en = std::getenv("XTIER_ROWS_URING");
+    if (en && std::strcmp(en, "0") == 0) return;
+    int nr = 4;
+    if (const char *rn = std::getenv("XTIER_ROWS_URING_RINGS")) nr = std::max(1, std::min(8, std::atoi(rn)));
+    // Round nr to a divisor of kBatchPages (16384 = 2^14) so every ring gets an equal page-aligned slice!
+    int pow2 = 1;
+    while (pow2 * 2 <= nr) pow2 *= 2;
+    nr = pow2;   // 1, 2, 4, or 8
+    slice_pages = kBatchPages / size_t(nr);
+    const size_t slice_bytes = slice_pages * kPage;
+    if (posix_memalign(reinterpret_cast<void **>(&shared_buf), kPage, kBatchPages * kPage) != 0) return;
+
+    caller_ring = new Ring();
+    caller_ring->slice_base = shared_buf;
+    caller_ring->slice_bytes = slice_bytes;
+    if (!init_one_ring(*caller_ring, /*single_issuer=*/false)) {
+      delete caller_ring;
+      caller_ring = nullptr;
+    }
+
+    std::vector<int> cpus = parse_cpus(size_t(nr));
+    for (int i = 0; i < nr; ++i) {
+      auto *r = new Ring();
+      r->cpu = (size_t(i) < cpus.size()) ? cpus[i] : -1;
+      r->slice_base = shared_buf + size_t(i) * slice_bytes;
+      r->slice_bytes = slice_bytes;
+      std::atomic<int> init_state{0};
+      std::thread(worker_loop, r, &init_state).detach();
+      while (init_state.load(std::memory_order_acquire) == 0) std::this_thread::yield();
+      if (init_state.load(std::memory_order_acquire) > 0) {
+        rings.push_back(r);
+      } else {
+        delete r;
+        break;
+      }
+    }
+    if (rings.size() == size_t(nr)) {
+      available = true;
+    } else {
+      // Partial init: keep rings[0] only if ready, else disable cleanly.
+      available = !rings.empty();
+      if (available) slice_pages = kBatchPages;
+    }
+  }
+
+  int ensure_fd_locked(int fd) {
+    int free_slot = -1;
+    for (size_t i = 0; i < kFixedFiles; ++i) {
+      if (target_fds[i] == fd) return int(i);
+      if (target_fds[i] == -1 && free_slot < 0) free_slot = int(i);
+    }
+    if (free_slot >= 0) {
+      target_fds[free_slot] = fd;
+      ++file_gen;
+    }
+    return free_slot;
+  }
+
+  void unregister_fds(const std::vector<int> &fds) {
+    if (!available || fds.empty()) return;
+    std::lock_guard<std::mutex> job(job_lock);
+    bool changed = false;
+    for (int fd : fds) {
+      for (size_t i = 0; i < kFixedFiles; ++i) {
+        if (target_fds[i] == fd) {
+          target_fds[i] = -1;
+          changed = true;
+        }
+      }
+    }
+    if (!changed) return;
+    ++file_gen;
+    if (caller_ring) sync_ring_files(*caller_ring, target_fds, file_gen);
+    std::atomic<size_t> done_count{rings.size()};
+    std::mutex done_m;
+    std::condition_variable done_cv;
+    for (Ring *ring : rings) {
+      {
+        std::lock_guard<std::mutex> lk(ring->m);
+        ring->sync_files_only = true;
+        ring->target_fds = target_fds;
+        ring->target_file_gen = file_gen;
+        ring->done_count = &done_count;
+        ring->done_m = &done_m;
+        ring->done_cv = &done_cv;
+        ++ring->gen;
+        ring->gen_atomic.store(ring->gen, std::memory_order_release);
+      }
+      ring->cv.notify_one();
+    }
+    for (int sp = 0; sp < 4000 && done_count.load(std::memory_order_acquire) > 0; ++sp) {
+#if defined(__x86_64__) || defined(_M_X64)
+      __builtin_ia32_pause();
+#endif
+    }
+    if (done_count.load(std::memory_order_acquire) > 0) {
+      std::unique_lock<std::mutex> dlk(done_m);
+      done_cv.wait(dlk, [&] { return done_count.load(std::memory_order_acquire) == 0; });
+    }
+  }
+
+  // Reads count_ (<= kBatchPages) pages into `dst_pages` (when dst_pages == shared_buf, uses zero-copy READ_FIXED!).
+  void read(const int *fds_, const uint64_t *offsets_, const uint32_t *required_, uint8_t *dst_pages, size_t count_,
+            const PagePiece *pieces = nullptr, const size_t *u_bounds = nullptr) {
+    if (count_ == 0) return;
+    std::lock_guard<std::mutex> job(job_lock);
+    const size_t nr = rings.size();
+    const size_t sp = slice_pages;
+    static thread_local std::vector<Extent> extents;
+    extents.clear();
+    extents.reserve(count_);
+
+    // Build per-ring extent ranges without crossing slice_pages boundaries so every extent stays inside its ring's
+    // registered READ_FIXED slice!
+    size_t r_lo[8] = {}, r_hi[8] = {};
+    const bool use_parallel = (nr > 1 && count_ > 64);
+    const size_t active_rings = use_parallel ? nr : 1;
+    const size_t pages_per_ring = use_parallel ? std::max<size_t>(1, (count_ + nr - 1) / nr) : count_;
+
+    for (size_t r = 0; r < active_rings; ++r) {
+      r_lo[r] = extents.size();
+      size_t p_lo, p_hi;
+      if (!use_parallel) {
+        p_lo = 0; p_hi = count_;
+      } else if (count_ > sp) {
+        // Large batch (> 4096 pages): align slices to [r * sp, (r+1) * sp) so every ring writes into its own
+        // registered READ_FIXED slice!
+        p_lo = std::min(count_, r * sp);
+        p_hi = std::min(count_, (r + 1) * sp);
+      } else {
+        // Medium batch (65..4096 pages): split evenly across rings (falls back to prep_read if outside ring's slice).
+        p_lo = std::min(count_, r * pages_per_ring);
+        p_hi = std::min(count_, (r + 1) * pages_per_ring);
+      }
+      for (size_t j = p_lo; j < p_hi;) {
+        const int fd = fds_[j];
+        const int fslot = ensure_fd_locked(fd);
+        const uint64_t base = offsets_[j];
+        size_t k = j + 1;
+        while (k < p_hi && (k - j) < kMaxExtentPages && fds_[k] == fd &&
+               offsets_[k] == base + uint64_t(k - j) * kPage) {
+          ++k;
+        }
+        const uint32_t np = uint32_t(k - j);
+        const uint32_t min_req = (np - 1) * uint32_t(kPage) + required_[k - 1];
+        extents.push_back({fd, fslot, base, j, np, min_req});
+        j = k;
+      }
+      r_hi[r] = extents.size();
+    }
+
+    if (!use_parallel && caller_ring && r_hi[0] > r_lo[0]) {
+      sync_ring_files(*caller_ring, target_fds, file_gen);
+      if (!run_ring_slice(*caller_ring, extents.data(), r_lo[0], r_hi[0], dst_pages, pieces, u_bounds)) {
+        fail("short or failed io_uring read");
+      }
+      return;
+    }
+
+    size_t dispatched = 0;
+    for (size_t r = 0; r < active_rings; ++r) if (r_hi[r] > r_lo[r]) ++dispatched;
+    if (dispatched == 0) return;
+
+    std::atomic<bool> failed{false};
+    std::atomic<size_t> done_count{dispatched};
+    std::mutex done_m;
+    std::condition_variable done_cv;
+    for (size_t r = 0; r < active_rings; ++r) {
+      if (r_hi[r] <= r_lo[r]) continue;
+      Ring *ring = rings[r];
+      {
+        std::lock_guard<std::mutex> lk(ring->m);
+        ring->sync_files_only = false;
+        ring->target_fds = target_fds;
+        ring->target_file_gen = file_gen;
+        ring->extents = extents.data();
+        ring->lo = r_lo[r];
+        ring->hi = r_hi[r];
+        ring->pages = dst_pages;
+        ring->pieces = pieces;
+        ring->u_bounds = u_bounds;
+        ring->failed = &failed;
+        ring->done_count = &done_count;
+        ring->done_m = &done_m;
+        ring->done_cv = &done_cv;
+        ++ring->gen;
+        ring->gen_atomic.store(ring->gen, std::memory_order_release);
+      }
+      ring->cv.notify_one();
+    }
+    if (done_count.load(std::memory_order_acquire) > 0) {
+      std::unique_lock<std::mutex> dlk(done_m);
+      done_cv.wait(dlk, [&] { return done_count.load(std::memory_order_acquire) == 0; });
+    }
+    if (failed.load(std::memory_order_relaxed)) fail("short or failed io_uring read");
+  }
+};
+
+static UringPool &uring_pool() {
+  static UringPool *pool = new UringPool();   // never destroyed: worker threads are detached
+  return *pool;
+}
+#endif
+
+static uint8_t *dispatch_direct_read(const int *fds, const uint64_t *offsets, const uint32_t *required,
+                                     uint8_t *fallback_pages, size_t count,
+                                     const PagePiece *pieces = nullptr, const size_t *u_bounds = nullptr,
+                                     bool *scattered_out = nullptr) {
+#ifdef XTIER_HAS_URING
+  if (uring_pool().available && count <= kBatchPages) {
+    uint8_t *buf = uring_pool().shared_buf;
+    uring_pool().read(fds, offsets, required, buf, count, pieces, u_bounds);
+    if (scattered_out) *scattered_out = (pieces != nullptr && u_bounds != nullptr);
+    return buf;
+  }
+#endif
+  io_pool().read(fds, offsets, required, fallback_pages, count);
+  if (scattered_out) *scattered_out = false;
+  return fallback_pages;
 }
 
 // Copy `length` bytes at file offset `offset` out of the consecutive read buffers from `page` on.
@@ -364,7 +888,8 @@ static void lookup_direct_legacy(Work *work) {
   };
   auto flush = [&] {
     if (pages) {
-      io_pool().read(fds.data(), offsets.data(), required.data(), s->pages, pages);
+      uint8_t *rbuf = dispatch_direct_read(fds.data(), offsets.data(), required.data(), s->pages, pages);
+      if (rbuf != s->pages) std::memcpy(s->pages, rbuf, pages * kPage);
       s->reads.fetch_add(pages, std::memory_order_relaxed);
       s->batches.fetch_add(1, std::memory_order_relaxed);
       if (pages > s->peak_pages.load(std::memory_order_relaxed)) s->peak_pages.store(pages, std::memory_order_relaxed);
@@ -419,13 +944,6 @@ struct DupItem {
   uint64_t src_idx;
 };
 
-struct PagePiece {
-  uint64_t page_key;   // (uint64_t(file) << 52) | (base >> 12)
-  uint8_t *dst;
-  uint16_t delta;
-  uint16_t take;
-  bool operator<(const PagePiece &o) const { return page_key < o.page_key; }
-};
 
 struct SeenTable {
   std::vector<uint64_t> keys;
@@ -527,16 +1045,20 @@ static void read_sorted_pieces(Store *s, std::vector<PagePiece> &pieces) {
   const size_t total_pages = u_fds.size();
   for (size_t u0 = 0; u0 < total_pages; u0 += kBatchPages) {
     const size_t batch_n = std::min(kBatchPages, total_pages - u0);
-    io_pool().read(u_fds.data() + u0, u_offsets.data() + u0, u_required.data() + u0, s->pages, batch_n);
+    bool scattered = false;
+    uint8_t *rbuf = dispatch_direct_read(u_fds.data() + u0, u_offsets.data() + u0, u_required.data() + u0,
+                                         s->pages, batch_n, pieces.data(), u_bounds.data() + u0, &scattered);
     s->reads.fetch_add(batch_n, std::memory_order_relaxed);
     s->batches.fetch_add(1, std::memory_order_relaxed);
     if (batch_n > s->peak_pages.load(std::memory_order_relaxed))
       s->peak_pages.store(batch_n, std::memory_order_relaxed);
-    for (size_t b = 0; b < batch_n; ++b) {
-      const uint8_t *page_ptr = s->pages + b * kPage;
-      const size_t p0 = u_bounds[u0 + b], p1 = u_bounds[u0 + b + 1];
-      for (size_t p = p0; p < p1; ++p) {
-        std::memcpy(pieces[p].dst, page_ptr + pieces[p].delta, pieces[p].take);
+    if (!scattered) {
+      for (size_t b = 0; b < batch_n; ++b) {
+        const uint8_t *page_ptr = rbuf + b * kPage;
+        const size_t p0 = u_bounds[u0 + b], p1 = u_bounds[u0 + b + 1];
+        for (size_t p = p0; p < p1; ++p) {
+          std::memcpy(pieces[p].dst, page_ptr + pieces[p].delta, pieces[p].take);
+        }
       }
     }
   }
@@ -634,6 +1156,9 @@ static void lookup_resident(Work *work) {
 }
 
 static void destroy(Store *s) {
+#ifdef XTIER_HAS_URING
+  if (!s->ram && !s->fds.empty() && uring_pool().available) uring_pool().unregister_fds(s->fds);
+#endif
   for (size_t k = 0; k < s->fds.size(); ++k) {
     if (s->maps[k]) munmap(s->maps[k], s->sizes[k]);
     close(s->fds[k]);
@@ -710,6 +1235,9 @@ XTIER_API Store *xtier_rows_open(uint64_t nseg, const char *const *paths, const 
     return s;
   }
   if (posix_memalign(reinterpret_cast<void **>(&s->pages), kPage, kBatchPages * kPage)) return give_up(s, ENOMEM);
+#ifdef XTIER_HAS_URING
+  (void)uring_pool();
+#endif
   const uint64_t per_slot = s->entry + 2 * sizeof(uint64_t);
   if (cache_bytes >= per_slot) {
     size_t hist = 4096;
@@ -754,10 +1282,7 @@ XTIER_API void xtier_rows_lookup(void *opaque) {
   while (took > seen && !s->lookup_max_ns.compare_exchange_weak(seen, took)) {}
 }
 
-// Warm `s->cache` for `ids[0..count)` on a background thread without output buffers (cross-chunk Engram lookahead).
-XTIER_API void xtier_rows_prefetch(Store *s, const int64_t *ids, uint64_t count) {
-  if (!s || s->ram || !s->slots || count == 0) return;
-  std::lock_guard<std::mutex> guard(s->batch_lock);
+static void prefetch_locked(Store *s, const int64_t *ids, uint64_t count) {
   const uint64_t W = s->row_bytes, SB = s->scale_bytes;
   static thread_local SeenTable seen_slots;
   static thread_local std::vector<std::pair<uint64_t, uint64_t>> fill_slots;   // (slot, id)
@@ -818,6 +1343,31 @@ XTIER_API void xtier_rows_prefetch(Store *s, const int64_t *ids, uint64_t count)
     s->keys[kv.first] = kv.second + 1;
     s->stamps[kv.first] = ((++s->clock) & kClockMask) | kPinned;
   }
+}
+
+// Warm `s->cache` for `ids[0..count)` on a background thread without output buffers (cross-chunk Engram lookahead).
+XTIER_API void xtier_rows_prefetch(Store *s, const int64_t *ids, uint64_t count) {
+  if (!s || s->ram || !s->slots || count == 0) return;
+  std::lock_guard<std::mutex> guard(s->batch_lock);
+  prefetch_locked(s, ids, count);
+}
+
+// Non-blocking advisory prefetch for decode Draft-Time Engram hints: skips immediately if a GPU lookup holds batch_lock.
+XTIER_API int xtier_rows_prefetch_try(Store *s, const int64_t *ids, uint64_t count) {
+  if (!s || s->ram || !s->slots || count == 0) return 0;
+  std::unique_lock<std::mutex> guard(s->batch_lock, std::try_to_lock);
+  if (!guard.owns_lock()) return 0;
+  prefetch_locked(s, ids, count);
+  return 1;
+}
+
+XTIER_API int xtier_rows_backend(Store *s) {
+  if (s && s->ram) return 2;
+#ifdef XTIER_HAS_URING
+  return uring_pool().available ? 1 : 0;
+#else
+  return 0;
+#endif
 }
 
 // Reads the scales of the owned rows [row_lo, row_hi) into memory (the whole table on one GPU; a TP rank never looks

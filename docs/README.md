@@ -23,7 +23,7 @@ English: [README](README.en.md) · [Quick start](quickstart.en.md)
 |---|---|
 | 从空机器到第一次请求：环境、模型准备、启动命令、测试请求 | [快速开始](quickstart.md)（[English](quickstart.en.md)） |
 | 已经有 SGLang 环境 | [快速上手](../README.md#快速上手) |
-| 测试过的版本：SGLang、Python、PyTorch、驱动、模型 | [支持情况](support.md#v024-的测试环境)、[constraints.txt](../constraints.txt) |
+| 测试过的版本：SGLang、Python、PyTorch、驱动、模型 | [支持情况](support.md#v025-的测试环境)、[constraints.txt](../constraints.txt) |
 | 不加载模型，核对 SGLang 和 XTier 对得上 | `python tools/check_sglang.py --strict` |
 | 单卡 24 GB（RTX 4090 / 3090）和约 120 GB 内存，比如租用的云主机 | [Qwen3.8 配置](../configs/qwen38-rtx4090-3090/README.md) |
 | Zen2 + 双卡（已准备，还没有在这类机器上跑过） | [部署说明](deploy-zen2-dual-gpu.md) |
@@ -86,6 +86,7 @@ English: [README](README.en.md) · [Quick start](quickstart.en.md)
 
 | 报告 | 内容 |
 |---|---|
+| [2026-12-23 v0.2.5：DS4.1-1214 全链路严格无损（TVD=0）提速与通用底座升级](reports/2026-12-23-v0.2.5-ds41-lossless-speedup.md) | 零 SGLang 补丁、对标官方 DeepInfer 逐位对齐：MXFP4 2-bit 差值压缩 `s2b`（AVX-512 VBMI + AVX2 双 ISA 0-ULP，宿主 RSS `-43.4 GiB` / `Swap 0`）+ 810 MiB 环形锁页异步 Scale 流水、全秩 NVFP4 草稿词表头（`355 MiB`，1.82×）、L0..L19 分层子块 64K 单块预填（默认 `64K/46 槽` + 1M KV）+ 可选 SM120 DSA 认证剪枝、4-Ring `io_uring READ_FIXED` 行表引擎与零同步 Draft-Time Engram 预热、解耦 `draft_gamma=5 / verify_stride=12` SAM 超块与严格 `TVD=0` `stochastic_sam`；DS4.1-1214 `decode_speed c=1 188.3`（`+19.7%`）、`agent_bench 186.6`（中位 `269.6`、`500K 337.1`）、`64K/520K` 冷预填 `7,576 / 9,933 tok/s`、`950K 104.5 tok/s`（`+14.8%`）、13 段 PPL `1.20924`；全量 Tier 0–3、TSan/ASan、SM86 模拟与新用户演练全绿 |
 | [2026-12-21 跟进 SGLang a0867fb（v0.2.4）](reports/2026-12-21-v0.2.4-sglang-a0867fb.md) | 核心依赖零变更；零补丁适配 SGLang `a0867fb934`（`EngramEmbedding` `weight_dtype`、`qsa_fp4` `k_scales/v_scales`、`<SM89` `fp4_quant_blocks` 软件 E4M3 缩放重建，5 架构 164 条指纹全绿）；Qwen3.8 64K 捞针预填受益上游 `sparse_gqa_prefill_sm120` 达 `4,289 tok/s`；DS4.1-1214 单会话 1M 全量 Tier 3（950K / `agent_bench` / 多模态 `6/6` / `abuse_test 44/44` / `2^31`&`2^32` 回绕 / SM86 整模型模拟）与干净 checkout 演练全过 |
 | [2026-12-16 v0.2.1：单会话与全并发深度剖析与通用引擎加速（DS4.1-1214 1M）](reports/2026-12-16-ds41-1214-c1-optimization.md) | 步级全链路剖析 + 5 项 100% 无损通用优化（MXFP4 单源 `vpermb` / `XTIER_WIDE_ROWS_M=2` / `ELASTIC_SMT` 默认关、`<4 MiB` 自动 Coalesce DMA、命中率骤降自适应突发换槽 W-TinyLFU、大并发 `m≥18` 门控 L3 Pre-Stash、`compact` `bs=1` 置信度截断与 `bs≥2` 填充行跳过 + 重标定 `sps-table.json`）；DS4.1-1214 5 域单发 `131.3 tok/s`（`24.2 ms/步`）、`agent_bench 182.3 tok/s`（`25.5 ms/步`）、950K 单会话 `109.9 tok/s`（`+49.5%`）、`code_c4 351.4 tok/s`，TSan/ASan/Tier 0–3 与 SM86 模拟全绿 |
 | [2026-12-15 v0.2.0：跟进 SGLang 22cc4c0、DS4.1-1214 单会话 1M 与通用底座加速](reports/2026-12-15-v0.2.0-sglang-22cc4c0.md) | 零补丁跟进 SGLang `22cc4c02cb`（PyTorch 2.15 / Triton 3.9 / FlashInfer 0.7.7）+ PR #27；落地 2 MiB THP+NUMA、弹性 SMT、解耦弹性预测器、W-TinyLFU 聚合 DMA 环、NVFP4 YMM 微核、DS4.1-1214 单会话 1M 与 64K 单块分块、5 步预热与启动台 Keep-Alive；DS4.1-1214 全量 Tier 3（520K `9,907 tok/s` / 950K 单会话 0 OOM / SM86 模拟）与 Hy4/Qwen Tier 2、TSan/ASan、新用户演练全过 |

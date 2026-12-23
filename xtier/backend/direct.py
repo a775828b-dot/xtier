@@ -39,6 +39,17 @@ SCALE_LIMIT = {'mxfp4': 254, 'nvfp4': 126, 'mxfp8': 254}   # the engine's check 
 PIECES = {(0, 'w1'): 0, (0, 'w3'): 1, (1, 'w2'): 4, (2, 'w1'): 2, (2, 'w3'): 3, (3, 'w2'): 5}
 
 
+def s2b_enabled(plan, scale_format: str) -> bool:
+    """Whether in-place MXFP4 2-bit delta scale compression (XTIER_MXFP4_S2B, default on) applies to `plan`."""
+    if scale_format != 'mxfp4' or getattr(plan, 'slots', 0) < getattr(plan, 'experts', 1):
+        return False
+    if os.environ.get('XTIER_MXFP4_S2B', '1') == '0':
+        return False
+    if float(os.environ.get('XTIER_DECODE_MISS_GPU', '0') or 0) > 0:
+        return False
+    return True
+
+
 def enabled():
     return os.environ.get('XTIER_FAST_LOAD', '0') == '1'
 
@@ -253,6 +264,8 @@ def finish():
         check_scales(plan, scale_format)
         if digest_enabled():
             logger.info('xtier: layer %d: shards digest %s', layer_id, digest(plan))
+        if s2b_enabled(plan, scale_format):
+            plan.compress_scales()
 
 
 def fill(plan, jobs, scale_format):

@@ -125,18 +125,28 @@ if(XTIER_CUDA_ROOT)
   set_target_properties(xtier_mailbox PROPERTIES BUILD_RPATH "$ORIGIN;${XTIER_CUDA_ROOT}/lib")
 endif()
 
-# Row tables on NVMe (xtier.tables: DeepSeek V4.1 Engram, Qwen3.8 PLE n-grams): exact rows read with O_DIRECT, a
-# bounded row cache; the lookup calls no CUDA API (a cudaLaunchHostFunc node).
+find_path(XTIER_URING_INCLUDE liburing.h)
+find_library(XTIER_URING_LIB uring)
+
+# Row tables on NVMe (xtier.tables: DeepSeek V4.1 Engram, Qwen3.8 PLE n-grams): exact rows read with O_DIRECT
+# (multi-ring io_uring READ_FIXED when liburing is present, automatic pread fallback otherwise), a bounded row cache;
+# the lookup calls no CUDA API (a cudaLaunchHostFunc node).
 add_library(xtier_tables SHARED tables/rows.cpp)
 target_compile_features(xtier_tables PRIVATE cxx_std_17)
-target_compile_options(xtier_tables PRIVATE -O2 -fvisibility=hidden -Wall -Wextra)
-target_link_libraries(xtier_tables PRIVATE Threads::Threads)
+target_compile_options(xtier_tables PRIVATE -O3 -fvisibility=hidden -Wall -Wextra)
+if(XTIER_URING_INCLUDE AND XTIER_URING_LIB)
+  target_include_directories(xtier_tables PRIVATE "${XTIER_URING_INCLUDE}")
+  target_compile_definitions(xtier_tables PRIVATE XTIER_HAS_URING=1)
+  target_link_libraries(xtier_tables PRIVATE "${XTIER_URING_LIB}" Threads::Threads)
+  message(STATUS "xtier: xtier_tables linked with liburing (${XTIER_URING_LIB})")
+else()
+  target_link_libraries(xtier_tables PRIVATE Threads::Threads)
+  message(STATUS "xtier: liburing not found; xtier_tables using pread fallback")
+endif()
 
 # Multi-drive NVMe KV cache tier (xtier.kvstore): O_DIRECT + io_uring volatile ring with CLOCK hot-entry relocation.
 option(XTIER_BUILD_KVSTORE "Build xtier_kvstore when liburing is available" ON)
 if(XTIER_BUILD_KVSTORE)
-  find_path(XTIER_URING_INCLUDE liburing.h)
-  find_library(XTIER_URING_LIB uring)
   if(XTIER_URING_INCLUDE AND XTIER_URING_LIB)
     add_library(xtier_kvstore SHARED kvstore/kvstore.cpp)
     target_include_directories(xtier_kvstore PRIVATE include "${XTIER_URING_INCLUDE}")

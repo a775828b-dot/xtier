@@ -303,6 +303,9 @@ class XTierMoEMethod(FusedMoEMethodBase):
                     self.experts, self.hidden, self.inter, self.format.name, time.perf_counter() - t0, how)
         if direct.digest_enabled() and source == 'copy':   # the others' once their reads are done (direct.finish)
             logger.info('xtier: layer %d: shards digest %s', self.cfg.layer_id, direct.digest(self.plan))
+        if source == 'copy' and direct.s2b_enabled(self.plan, self.format.name):
+            if self.plan.compress_scales():
+                self.prefill._refresh_shards()
 
     def process_weights_after_loading(self, layer):
         if self.plan is None:   # some expert tensor never came through the loader: those weights would be garbage
@@ -403,6 +406,47 @@ class XTierMoEMethod(FusedMoEMethodBase):
             if scale != 1.0:
                 out.mul_(scale)
         return StandardCombineInput(hidden_states=out)
+
+    def can_apply_prequant(self, layer, m: int) -> bool:
+        from xtier.backend import prefill as _bp
+        if self.prefill is None or self.prefill.cold is not None or not self.prefill.mxfp4:
+            return False
+        if self.pool is not None and self.pool.full:
+            return False
+        if _bp.cpu_share():
+            return False
+        if os.environ.get('XTIER_PREFILL_FP4') != '1' or not self.prefill._fp4_ready(torch.bfloat16):
+            return False
+        if m <= config.decode_max() or m < max(1, config.gpu_prefill_min()):
+            return False
+        if tail.eval_rank() and not self.cfg.draft:
+            return False
+        return True
+
+    def apply_prequant(self, layer, xq_all, xsf_all, out, ids, weights, *, add_to_out: bool = False):
+        if not XTierMoEMethod._localized:
+            XTierMoEMethod._localize_all()
+        if XTierMoEMethod._registered < len(XTierMoEMethod.layers):
+            XTierMoEMethod._register_all()
+        ids = ids.to(torch.int32).contiguous()
+        weights = weights.to(torch.float32).contiguous()
+        m, k = ids.shape
+        if self.pool is not None and not self.pool.full:
+            from xtier.cache import pool as cache_pool
+            cache_pool.record_prompt(self.pool, ids)
+        rsf = layer.moe_runner_config.routed_scaling_factor
+        scale = float(rsf) if (rsf is not None and rsf != 1.0 and not layer.should_fuse_routed_scaling_factor_in_topk) else 1.0
+        self._cache_start()
+        self.prefill.run(
+            0, out.data_ptr(), ids.data_ptr(), weights.data_ptr(), m, k,
+            torch.cuda.current_stream().cuda_stream,
+            output_dtype=out.dtype,
+            prequant=(xq_all, xsf_all),
+            add_to_out=add_to_out,
+            out_scale=scale,
+        )
+        self.calls['gpu_prefill'] += 1
+        return out
 
     def _decode(self, x, ids, weights, m, k, out_bf16=False, scale=1.0):
         H = self.hidden

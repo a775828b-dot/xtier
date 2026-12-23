@@ -133,9 +133,22 @@ class EngramLookup:
     def fill(self, indices, out):
         from sglang.kernels.ops.embeddings.engram_gather import engram_gather
 
-        if indices.numel():
+        n = indices.numel()
+        if not n:
+            return out
+        # Cap eager prefill GraphLookup staging at 131,072 ids (~34 MiB) instead of rounding a 64K chunk
+        # (1.5M ids) up to 2M rows (~544 MiB permanent GPU VRAM + 544 MiB pinned RAM per Engram layer).
+        max_chunk = 131072
+        if n <= max_chunk or torch.cuda.is_current_stream_capturing():
             rows, scales, sequential = self.lookup.fetch(indices)
             engram_gather(rows.data_ptr(), scales.data_ptr(), sequential, out.view(-1, ROW_BYTES), ROW_BYTES, BLOCK)
+            return out
+        flat_ids = indices.reshape(-1)
+        flat_out = out.view(-1, ROW_BYTES)
+        for a in range(0, n, max_chunk):
+            b = min(n, a + max_chunk)
+            rows, scales, sequential = self.lookup.fetch(flat_ids[a:b])
+            engram_gather(rows.data_ptr(), scales.data_ptr(), sequential, flat_out[a:b], ROW_BYTES, BLOCK)
         return out
 
     def __call__(self, indices):
@@ -214,7 +227,7 @@ def _lookahead_loop():
             job = _lookahead_job[0]
             _lookahead_job[0] = None
         try:
-            windows, hasher = job
+            windows, hasher, nonblocking = job
             n = int(hasher.max_ngram_size)
             shifts = torch.arange(n, dtype=torch.int64)
             for seg_ids, lo0, start, end in windows:
@@ -229,19 +242,32 @@ def _lookahead_loop():
                 hash_ids, _ = hasher.hash_windows(tokens, blocked)
                 for index, (embedding, _) in sorted(_prefetching.items()):
                     if index < hash_ids.shape[1]:
-                        embedding._xtier_rows.prefetch(hash_ids[:, index])
+                        if nonblocking:
+                            embedding._xtier_rows.prefetch_try(hash_ids[:, index])
+                        else:
+                            embedding._xtier_rows.prefetch(hash_ids[:, index])
         except Exception as exc:
             logger.debug('xtier: Engram cross-chunk lookahead skipped: %s', exc)
 
 
-def _submit_lookahead(windows, hasher):
+def _submit_lookahead(windows, hasher, nonblocking=False):
     with _lookahead_cv:
         if not _lookahead_started[0]:
             t = threading.Thread(target=_lookahead_loop, name='xtier-engram-lookahead', daemon=True)
             t.start()
             _lookahead_started[0] = True
-        _lookahead_job[0] = (windows, hasher)
+        if nonblocking and _lookahead_job[0] is not None:
+            return
+        _lookahead_job[0] = (windows, hasher, bool(nonblocking))
         _lookahead_cv.notify()
+
+
+def prefetch_decode_tokens(windows):
+    """Zero-GPU-sync Draft-Time Engram prefetch for CPU-known Recall plan windows: [(seg_ids, lo0, start, end)]."""
+    if (not windows or not _prefetching or _last_hasher[0] is None
+            or os.environ.get('XTIER_ENGRAM_DRAFT_PREFETCH', '1') == '0'):
+        return
+    _submit_lookahead(windows, _last_hasher[0], nonblocking=True)
 
 
 def _on_forward_batch_init(ret, cls, batch, model_runner=None, *args, **kwargs):
@@ -302,29 +328,41 @@ def _late_layer_tail_layout(original, *args, **kwargs):
     return original(*args, **kwargs)
 
 
+_deferred_engram_prefetch = []  # [(index, embedding, side, view)] for chained large-prefill Engram staging
+
+
+def _launch_one_prefetch(embedding, side, view):
+    main = torch.cuda.current_stream()
+    ids = view.contiguous()
+    out = torch.empty(*view.shape, ROW_BYTES, dtype=torch.bfloat16, device=view.device)
+    side.wait_stream(main)
+    with torch.cuda.stream(side):
+        embedding._xtier_lookup.fill(ids, out)
+        done = torch.cuda.Event()
+        done.record(side)
+    embedding._xtier_prefetched = (_view_key(view), out, done, ids)
+
+
 def _prefetch(hash_ids, self, input_ids, *args, **kwargs):
     """After ``EngramHasher.forward`` (hash ids [T, Engram layers, hash columns]): every Engram layer's lookup starts
-    on its side stream. The ids are made contiguous and the output allocated on the current stream, and both stay
-    referenced until the layer has waited for the lookup."""
+    on its side stream. For large prefills (>= 16K tokens, multiple Engram layers), chain layer 14 after layer 1
+    finishes so their staging buffers never coexist while retaining 12 full layers (L2..L13) of async NVMe overlap."""
+    _deferred_engram_prefetch.clear()
     if not _prefetching or hash_ids.dim() != 3 or hash_ids.shape[0] == 0 or not hash_ids.is_cuda:
         return hash_ids
-    if _next_chunk_windows[0] is not None:
+    if not torch.cuda.is_current_stream_capturing():
         if getattr(self, '_cpu_hash_params', None) is None:
             self._cpu_hash_params = tuple(t.cpu() for t in (self.token_map, self.multipliers, self.primes, self.offsets))
         _last_hasher[0] = self
-    main = torch.cuda.current_stream()
-    for index, (embedding, side) in _prefetching.items():
-        if index >= hash_ids.shape[1]:
-            continue
+    items = [(idx, emb, side) for idx, (emb, side) in sorted(_prefetching.items()) if idx < hash_ids.shape[1]]
+    chain = len(items) > 1 and hash_ids.shape[0] >= 16384 and not torch.cuda.is_current_stream_capturing()
+    for pos_i, (index, embedding, side) in enumerate(items):
         view = hash_ids[:, index]
-        ids = view.contiguous()
-        out = torch.empty(*view.shape, ROW_BYTES, dtype=torch.bfloat16, device=view.device)
-        side.wait_stream(main)
-        with torch.cuda.stream(side):
-            embedding._xtier_lookup.fill(ids, out)
-            done = torch.cuda.Event()
-            done.record(side)
-        embedding._xtier_prefetched = (_view_key(view), out, done, ids)
+        if chain and pos_i > 0:
+            embedding._xtier_prefetched = None
+            _deferred_engram_prefetch.append((embedding, side, view))
+        else:
+            _launch_one_prefetch(embedding, side, view)
     return hash_ids
 
 
@@ -339,6 +377,9 @@ def _owned_rows(self, indices):
         if key == _view_key(indices):
             hit_out = out
     out_rows = hit_out if hit_out is not None else self._xtier_lookup(indices)
+    if _deferred_engram_prefetch and not torch.cuda.is_current_stream_capturing():
+        nxt_emb, nxt_side, nxt_view = _deferred_engram_prefetch.pop(0)
+        _launch_one_prefetch(nxt_emb, nxt_side, nxt_view)
     if (_next_chunk_windows[0] is not None and _last_hasher[0] is not None
             and _prefetching and not torch.cuda.is_current_stream_capturing()):
         last_embed = _prefetching[max(_prefetching)][0]
@@ -590,7 +631,7 @@ def _markov_step_bias(original, self, prev_tokens, *, hidden_states=None, state=
 
 
 def install(registry, hook_type):
-    from xtier.packs.deepseek_v4 import dsa_indexer_sm120, mhc_sm120, ragged_verify, wo_a
+    from xtier.packs.deepseek_v4 import dsa_indexer_sm120, layer_major_prefill, mhc_sm120, ragged_verify, wo_a
     from xtier.packs.speculative import recall
 
     registry.register('sglang.srt.speculative.dspark_components.dspark_planner.DSparkVerifyPlanner.set_forced_budget_frac',
@@ -599,6 +640,7 @@ def install(registry, hook_type):
     wo_a.install(registry, hook_type)
     mhc_sm120.install(registry, hook_type)
     dsa_indexer_sm120.install(registry, hook_type)
+    layer_major_prefill.install(registry, hook_type)
     if os.environ.get('XTIER_FP8_CONFIGS', '1') != '0':   # speed only: 0 keeps SGLang's own configs
         registry.register(FP8_CONFIGS, _fp8_configs, hook_type.AROUND)
     registry.register(MXFP8_LINEAR, _mxfp8_linear, hook_type.AROUND)
@@ -628,8 +670,12 @@ def install(registry, hook_type):
             registry.register(FORWARD_BATCH_INIT, _on_forward_batch_init, hook_type.AFTER)
         registry.register(TAIL_LAYOUT, _late_layer_tail_layout, hook_type.AROUND)
     if os.environ.get('XTIER_DRAFT_LMHEAD_FP8', '1') != '0' and torch.cuda.get_device_capability() >= (8, 9):
-        from xtier.packs.speculative import draft_lmhead_fp8
-        draft_lmhead_fp8.install(registry, hook_type, DSPARK_DRAFT)
+        if os.environ.get('XTIER_DRAFT_LMHEAD_FP4', '1') != '0' and torch.cuda.get_device_capability() >= (10, 0):
+            from xtier.packs.speculative import draft_lmhead_fp4
+            draft_lmhead_fp4.install(registry, hook_type, DSPARK_DRAFT)
+        else:
+            from xtier.packs.speculative import draft_lmhead_fp8
+            draft_lmhead_fp8.install(registry, hook_type, DSPARK_DRAFT)
     if os.environ.get('XTIER_DS_MARKOV_PAD2', '1') != '0' and torch.cuda.get_device_capability()[0] == 12:
         registry.register('sglang.srt.models.deepseek_v4_dspark.DSparkV4MarkovHead.step_bias',
                           _markov_step_bias, hook_type.AROUND)

@@ -31,8 +31,9 @@ from importlib import metadata
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FEATURES = dict(XTIER='1', XTIER_ENGRAM_ROWS='nvme', XTIER_ENGRAM_PREFETCH='1', XTIER_DRAFT='1', XTIER_FP8_WEIGHTS='1',
                 XTIER_CACHE_ELASTIC='1', XTIER_FAST_LOAD='1', XTIER_KV_OFFLOAD='1', XTIER_HY4_HYBRID_SWA='1',
-                XTIER_HY4_KV_FP4='1', XTIER_INKLING2_KV_FP4='1', XTIER_DSPARK_TRUNCATE='0.20',
-                XTIER_DRAFT_LMHEAD_FP8='1', XTIER_INKLING2_MARKOV_PAD2='1', XTIER_RECALL='1')
+                XTIER_HY4_KV_FP4='1', XTIER_INKLING2_KV_FP4='1', XTIER_DSPARK_TRUNCATE='0.20', XTIER_DSPARK_SUPERBLOCK='1',
+                XTIER_DRAFT_LMHEAD_FP8='1', XTIER_DRAFT_LMHEAD_FP4='1', XTIER_DS_LAYER_MAJOR_PREFILL='1', XTIER_DS_CERT_PRUNE='1',
+                XTIER_INKLING2_MARKOV_PAD2='1', XTIER_RECALL='1')
 SOURCES = ROOT / 'tools' / 'hook_sources.json'
 _FB, _MOE = 'sglang.srt.model_executor.forward_batch_info.ForwardBatch', 'sglang.srt.layers.moe.fused_moe_triton.layer.FusedMoE'
 ATTRIBUTES = [   # (class, attribute, what XTier loses without it)

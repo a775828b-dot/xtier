@@ -60,7 +60,11 @@ def engine() -> C.CDLL:
                                 ('cold_read', [_P, _I, _P, _P, _P, _P, _I], _I), ('cold_stats', [_P, _P], None),
                                 ('cold_submit', [_P, _I, _P, _P, _P, _P, _I, _P, _I], _P),
                                 ('cold_wait', [_P, _P, _I, _I], _I), ('cold_finish', [_P, _P], _I),
-                                ('cold_close', [_P], None), ('cold_error', [], C.c_char_p)):
+                                ('cold_close', [_P], None), ('cold_error', [], C.c_char_p),
+                                ('compress_scales', [_P], _I), ('scales_compressed', [_P], _I),
+                                ('scale_group', [_P], _I),
+                                ('decode_scales', [_P, _I, _I, _I, _P, C.c_size_t], _I),
+                                ('pack_chunk', [_P, _I, _I, _I, _I, _P, _P, _P, _P], _I)):
             fn = getattr(lib, 'xtier_' + name)
             fn.argtypes, fn.restype = args, res
         _engine = lib
@@ -197,6 +201,46 @@ class CpuPlan:
                 raise RuntimeError(self.lib.xtier_last_error().decode())
             rows.append([(pointers[j], sizes[j]) for j in range(6)])
         return rows
+
+    def compress_scales(self) -> bool:
+        """Compress MXFP4 UE8M0 block scales in-place into s2b (returns True if compressed, False if N/A)."""
+        if not self.plan:
+            raise RuntimeError('Plan is closed')
+        rc = self.lib.xtier_compress_scales(self.plan)
+        if rc < 0:
+            raise RuntimeError(self.lib.xtier_last_error().decode())
+        return rc == 0
+
+    def scales_compressed(self) -> bool:
+        """True when s2b scale compression is active on this plan."""
+        if not self.plan:
+            return False
+        return self.lib.xtier_scales_compressed(self.plan) > 0
+
+    def scale_group(self) -> int:
+        """Block scale group size (16 for NVFP4, 32 for MXFP4/MXFP8)."""
+        if not self.plan:
+            raise RuntimeError('Plan is closed')
+        rc = self.lib.xtier_scale_group(self.plan)
+        if rc < 0:
+            raise RuntimeError(self.lib.xtier_last_error().decode())
+        return int(rc)
+
+    def decode_scales(self, slot: int, node: int, piece: int, dst_ptr: int, dst_bytes: int) -> None:
+        """Decode one slot's scale piece (2=gate, 3=up, 5=down) on `node` into raw row-major bytes at `dst_ptr`."""
+        if not self.plan:
+            raise RuntimeError('Plan is closed')
+        if self.lib.xtier_decode_scales(self.plan, int(slot), int(node), int(piece), int(dst_ptr), int(dst_bytes)) < 0:
+            raise RuntimeError(self.lib.xtier_last_error().decode())
+
+    def pack_chunk(self, e0: int, e1: int, up_first: bool = False, interleave_scales: bool = False,
+                   w13: int = 0, w2: int = 0, s13: int = 0, s2: int = 0) -> None:
+        """Pack experts [e0, e1) from NUMA shards into contiguous host buffers (0 skips a buffer)."""
+        if not self.plan:
+            raise RuntimeError('Plan is closed')
+        if self.lib.xtier_pack_chunk(self.plan, int(e0), int(e1), int(bool(up_first)), int(bool(interleave_scales)),
+                                     w13 or None, w2 or None, s13 or None, s2 or None) < 0:
+            raise RuntimeError(self.lib.xtier_last_error().decode())
 
     def slot_table(self):
         """Per expert, its RAM slot or -1 (between forwards)."""

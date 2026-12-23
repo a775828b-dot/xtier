@@ -203,7 +203,8 @@ def _add_bf16_rows(ACC, PART, ROWS, B: tl.constexpr, HID: tl.constexpr):
 @tr.jit
 def _reduce_band(PARTS, PERM, OFF, ACC, CPU_OUT, CPU_IDX, OUT,
                  IS_FIRST: tl.constexpr, IS_LAST: tl.constexpr, HAS_CPU: tl.constexpr,
-                 B: tl.constexpr, HID: tl.constexpr):
+                 B: tl.constexpr, HID: tl.constexpr, ADD_TO_OUT: tl.constexpr = False,
+                 OUT_SCALE: tl.constexpr = 1.0):
     """Chunk-ordered FP32 reduction of a band of per-(chunk, token) BF16 outputs.
     Preserves exact IEEE-754 left-to-right addition order across chunks (bitwise identical to _add_bf16_rows + _emit)."""
     t = tl.program_id(0).to(tl.int64)
@@ -225,7 +226,13 @@ def _reduce_band(PARTS, PERM, OFF, ACC, CPU_OUT, CPU_IDX, OUT,
             ci = tl.load(CPU_IDX + t)
             if ci >= 0:
                 acc += tl.load(CPU_OUT + ci.to(tl.int64) * HID + n, mask, 0.0)
-        tl.store(OUT + t * HID + n, acc.to(tl.bfloat16), mask)
+        routed = acc.to(tl.bfloat16)
+        if OUT_SCALE != 1.0:
+            routed = (routed.to(tl.float32) * OUT_SCALE).to(tl.bfloat16)
+        if ADD_TO_OUT:
+            prev = tl.load(OUT + t * HID + n, mask, 0.0).to(tl.bfloat16)
+            routed = (routed.to(tl.float32) + prev.to(tl.float32)).to(tl.bfloat16)
+        tl.store(OUT + t * HID + n, routed, mask)
     else:
         tl.store(ACC + t * HID + n, acc, mask)
 
@@ -310,6 +317,35 @@ def _copy_pool_chunk8(A0, A1, S0, S1, PACK0: tl.int64, PACK1: tl.int64, I_HALF_Q
     p = tl.program_id(1)
     shift = (i & 3).to(tl.int64) * 16
     raw = tl.where(i < 4, (PACK0 >> shift) & 0x3FFF, (PACK1 >> shift) & 0x3FFF)
+    if raw == 0x3FFF:
+        return
+    r = raw.to(tl.int64)
+    i64 = i.to(tl.int64)
+    off = p.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    w13_q = 2 * I_HALF_Q
+    if p * BLOCK < w13_q:
+        m0 = off < I_HALF_Q
+        tl.store(S0 + i64 * w13_q + off, tl.load(A0 + r * w13_q + I_HALF_Q + off, mask=m0, other=0), mask=m0)
+        m1 = (off >= I_HALF_Q) & (off < w13_q)
+        tl.store(S0 + i64 * w13_q + off, tl.load(A0 + r * w13_q + (off - I_HALF_Q), mask=m1, other=0), mask=m1)
+    if p * BLOCK < W2_Q:
+        m2 = off < W2_Q
+        tl.store(S1 + i64 * W2_Q + off, tl.load(A1 + r * W2_Q + off, mask=m2, other=0), mask=m2)
+
+
+@tr.jit
+def _copy_pool_chunk32(A0, A1, S0, S1,
+                       P0: tl.int64, P1: tl.int64, P2: tl.int64, P3: tl.int64,
+                       P4: tl.int64, P5: tl.int64, P6: tl.int64, P7: tl.int64,
+                       I_HALF_Q, W2_Q, BLOCK: tl.constexpr):
+    """Fused 64-bit D2D copy of up to 32 pool-resident experts into staging slot ([gate; up] -> [up; gate] + down)."""
+    i = tl.program_id(0)
+    p = tl.program_id(1)
+    shift = (i & 3).to(tl.int64) * 16
+    g = i >> 2
+    word = tl.where(g == 0, P0, tl.where(g == 1, P1, tl.where(g == 2, P2, tl.where(g == 3, P3,
+           tl.where(g == 4, P4, tl.where(g == 5, P5, tl.where(g == 6, P6, P7)))))))
+    raw = (word >> shift) & 0x3FFF
     if raw == 0x3FFF:
         return
     r = raw.to(tl.int64)
@@ -522,6 +558,13 @@ class _DeviceArray:
                                              version=3, strides=None)
 
 
+def _cuda_avail_bytes() -> int:
+    """True free VRAM available to PyTorch allocations (OS free + PyTorch caching allocator free pool)."""
+    free_os = torch.cuda.mem_get_info()[0]
+    cached_free = max(0, torch.cuda.memory_reserved() - torch.cuda.memory_allocated())
+    return free_os + cached_free
+
+
 def _device_tensor(address, shape, dtype):
     if dtype == torch.bfloat16:
         return torch.as_tensor(_DeviceArray(address, shape, '<i2'), device='cuda').view(torch.bfloat16)
@@ -554,6 +597,8 @@ def _runtime():
         lib.cudaHostGetDevicePointer.argtypes = [C.POINTER(C.c_void_p), C.c_void_p, C.c_uint]
         lib.cudaMemcpy2DAsync.argtypes = [C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t,
                                           C.c_size_t, C.c_size_t, C.c_int, C.c_void_p]
+        lib.cudaMemcpyAsync.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t, C.c_int, C.c_void_p]
+        lib.cudaStreamSynchronize.argtypes = [C.c_void_p]
         _cudart = lib
     return _cudart
 
@@ -612,9 +657,245 @@ def _warn_pin_fallback(reason: str) -> None:
         logger.warning('xtier: %s; uploading unpinned shards via reusable pinned bounce buffer', reason)
 
 
+_fp4_dma_ring = None
+_fp4_dma_ring_lock = threading.Lock()
+_fp4_dma_ring_warned = False
+
+
+class _Fp4DmaRing:
+    """Fixed ring-buffered pinned host DMA slab for FP4 prefill (shared across all layers).
+
+    Eliminates per-layer full-model pinned scale copies (~10.8-15.8 GiB across 40L) and keeps host VmLck strictly
+    bounded (<= 135 MiB in scale-only mode when shards are pinned; <= 2.35 GiB in full mode when shards are unpinned).
+    """
+
+    def __init__(self, n_slabs: int, slot_shapes, full: bool):
+        self.n_slabs = int(n_slabs)
+        self.slot_shapes = tuple(tuple(s) for s in slot_shapes)
+        self.full = bool(full)
+        self.cursor = 0
+        self.slabs = []
+        self.events = []
+        self.nbytes = 0
+        for _ in range(self.n_slabs):
+            if self.full:
+                bufs = tuple(torch.empty(sh, dtype=torch.uint8, pin_memory=True) for sh in self.slot_shapes)
+                self.nbytes += sum(b.numel() for b in bufs)
+            else:
+                b2 = torch.empty(self.slot_shapes[2], dtype=torch.uint8, pin_memory=True)
+                b3 = torch.empty(self.slot_shapes[3], dtype=torch.uint8, pin_memory=True)
+                bufs = (None, None, b2, b3)
+                self.nbytes += b2.numel() + b3.numel()
+            self.slabs.append(bufs)
+            self.events.append(torch.cuda.Event())
+
+    def sync_all(self):
+        for ev in self.events:
+            ev.synchronize()
+
+
+def _get_fp4_dma_ring(slot_shapes, full: bool, min_slabs: int = 4):
+    global _fp4_dma_ring, _fp4_dma_ring_warned, _layer_scale_stage
+    if _bounce_disabled:
+        return None
+    env_slabs = int(os.environ.get('XTIER_PREFILL_DMA_SLABS', '0') or 0)
+    if env_slabs > 0:
+        n_slabs = max(2, min(32, env_slabs))
+    elif full:
+        n_slabs = 4
+    else:
+        scale_bytes = math.prod(slot_shapes[2]) + math.prod(slot_shapes[3])
+        cap_slabs = max(4, min(24, (256 << 20) // max(1, scale_bytes)))
+        # Monotonic high-water mark: never shrink the ring (prevents cross-layer cudaHostAlloc thrashing).
+        n_slabs = max(4, min(cap_slabs, int(min_slabs)))
+    key_shapes = tuple(tuple(s) for s in slot_shapes)
+    with _fp4_dma_ring_lock:
+        r = _fp4_dma_ring
+        if r is not None and r.slot_shapes == key_shapes and r.full == bool(full) and r.n_slabs >= n_slabs:
+            return r
+        if r is not None:
+            r.sync_all()
+            _fp4_dma_ring = None
+        try:
+            _fp4_dma_ring = _Fp4DmaRing(n_slabs, key_shapes, full=bool(full))
+            logger.info('xtier: FP4 prefill pinned DMA ring: %d slabs x %.1f MiB (%.1f MiB total, mode=%s)',
+                        n_slabs, _fp4_dma_ring.nbytes / n_slabs / (1 << 20), _fp4_dma_ring.nbytes / (1 << 20),
+                        'full' if full else 'scale')
+            return _fp4_dma_ring
+        except RuntimeError as exc:
+            if not _fp4_dma_ring_warned:
+                _fp4_dma_ring_warned = True
+                logger.warning('xtier: FP4 pinned DMA ring allocation failed (%s); falling back', exc)
+            return None
+
+
+
+_layer_scale_stage = None
+_layer_scale_stage_lock = threading.Lock()
+
+
+class _LayerScaleSlot:
+    def __init__(self, s13_shape, s2_shape):
+        self.s13 = torch.empty(s13_shape, dtype=torch.uint8, pin_memory=True)
+        self.s2 = torch.empty(s2_shape, dtype=torch.uint8, pin_memory=True)
+        self.owner = None
+        self.ready = threading.Event()
+        self.ready.set()
+        self.err = None
+        self.dma_ev = torch.cuda.Event()
+        self.dma_used = False
+
+
+class _LayerScaleStage:
+    """Double-buffered async per-layer pinned scale staging (2 x ~405 MiB = 0.79 GiB across all 40 layers).
+
+    Eliminates both the ~10.8 GiB permanent per-layer _ensure_fp4_scales copy and main-thread synchronous
+    pack_chunk stalls during cross-layer prefetch by unpacking + SWIZZLED_128x4 packing layer i+1 on a
+    background thread while layer i computes on the GPU.
+    """
+
+    def __init__(self, E: int, s13_row_shape, s2_row_shape):
+        self.key = (int(E), tuple(s13_row_shape), tuple(s2_row_shape))
+        self.E = int(E)
+        s13_sh = (self.E,) + tuple(s13_row_shape)
+        s2_sh = (self.E,) + tuple(s2_row_shape)
+        self.slots = [_LayerScaleSlot(s13_sh, s2_sh), _LayerScaleSlot(s13_sh, s2_sh)]
+        self.nbytes = 2 * (self.slots[0].s13.numel() + self.slots[0].s2.numel())
+        self._mu = threading.Lock()
+        self._cv = threading.Condition(self._mu)
+        self._queue = []
+        self._closed = False
+        self._worker = threading.Thread(target=self._run, name='xtier-scale-stage', daemon=True)
+        self._worker.start()
+
+    def _run(self):
+        while True:
+            with self._cv:
+                while not self._queue and not self._closed:
+                    self._cv.wait()
+                if self._closed and not self._queue:
+                    return
+                idx, plan, ev, used = self._queue.pop(0)
+            slot = self.slots[idx]
+            try:
+                if used:
+                    ev.synchronize()
+                plan.native.pack_chunk(0, self.E, up_first=True, interleave_scales=True,
+                                       s13=slot.s13.data_ptr(), s2=slot.s2.data_ptr())
+                slot.err = None
+            except BaseException as exc:
+                slot.err = exc
+            finally:
+                slot.ready.set()
+
+    def _submit_locked(self, idx: int, plan):
+        slot = self.slots[idx]
+        slot.owner = plan
+        slot.err = None
+        slot.ready.clear()
+        ev = slot.dma_ev
+        used = slot.dma_used
+        slot.dma_used = False
+        self._queue.append((idx, plan, ev, used))
+        self._cv.notify()
+
+    def ensure_ready(self, plan, exclude_plan=None) -> int:
+        with self._mu:
+            for i, sl in enumerate(self.slots):
+                if sl.owner is plan:
+                    idx = i
+                    break
+            else:
+                idx = 1 if (exclude_plan is not None and self.slots[0].owner is exclude_plan) else 0
+                if not self.slots[idx].ready.is_set():
+                    other = idx ^ 1
+                    if self.slots[other].ready.is_set() and self.slots[other].owner is not exclude_plan:
+                        idx = other
+                # Wait for any in-flight pack into idx before reusing it
+                prev_ready = self.slots[idx].ready
+                if not prev_ready.is_set():
+                    self._mu.release()
+                    try:
+                        prev_ready.wait()
+                    finally:
+                        self._mu.acquire()
+                self._submit_locked(idx, plan)
+            ready = self.slots[idx].ready
+        ready.wait()
+        if self.slots[idx].err is not None:
+            raise self.slots[idx].err
+        return idx
+
+    def prefetch_async(self, plan, exclude_slot: int) -> None:
+        if plan is None:
+            return
+        with self._mu:
+            for sl in self.slots:
+                if sl.owner is plan:
+                    return
+            idx = exclude_slot ^ 1
+            if not self.slots[idx].ready.is_set():
+                return  # already busy packing another layer
+            self._submit_locked(idx, plan)
+
+    def get_slot(self, plan):
+        with self._mu:
+            for i, sl in enumerate(self.slots):
+                if sl.owner is plan:
+                    idx = i
+                    ready = sl.ready
+                    break
+            else:
+                idx = None
+                ready = None
+        if idx is None:
+            idx = self.ensure_ready(plan)
+        else:
+            ready.wait()
+            if self.slots[idx].err is not None:
+                raise self.slots[idx].err
+        return self.slots[idx]
+
+    def close(self):
+        for sl in self.slots:
+            sl.ready.wait()
+            if sl.dma_used:
+                sl.dma_ev.synchronize()
+                sl.dma_used = False
+        with self._cv:
+            self._closed = True
+            self._cv.notify_all()
+        self._worker.join(timeout=2.0)
+
+
+def _get_layer_scale_stage(E: int, slot_shapes):
+    global _layer_scale_stage
+    if _bounce_disabled:
+        return None
+    s13_row = tuple(slot_shapes[2][1:])
+    s2_row = tuple(slot_shapes[3][1:])
+    key = (int(E), s13_row, s2_row)
+    with _layer_scale_stage_lock:
+        st = _layer_scale_stage
+        if st is not None and st.key == key:
+            return st
+        if st is not None:
+            st.close()
+            _layer_scale_stage = None
+        try:
+            _layer_scale_stage = _LayerScaleStage(E, s13_row, s2_row)
+            logger.info('xtier: FP4 prefill double-buffered layer scale stage: 2 x %.1f MiB (%.1f MiB total, async)',
+                        _layer_scale_stage.nbytes / 2 / (1 << 20), _layer_scale_stage.nbytes / (1 << 20))
+            return _layer_scale_stage
+        except RuntimeError as exc:
+            logger.warning('xtier: FP4 layer scale stage allocation failed (%s); falling back to ring', exc)
+            return None
+
+
 def _reset_pin_state() -> None:
     """Reset process-wide pin accounting and bounce state (for tests)."""
     global _pinned_bytes, _pin_exhausted, _pin_warned, _bounce_slots, _bounce_idx, _bounce_disabled
+    global _fp4_dma_ring, _fp4_dma_ring_warned, _layer_scale_stage
     with _pin_lock:
         _pinned_bytes = 0
         _pin_exhausted = False
@@ -623,6 +904,15 @@ def _reset_pin_state() -> None:
         _bounce_slots = None
         _bounce_idx = 0
         _bounce_disabled = False
+    with _fp4_dma_ring_lock:
+        if _fp4_dma_ring is not None:
+            _fp4_dma_ring.sync_all()
+        _fp4_dma_ring = None
+        _fp4_dma_ring_warned = False
+    with _layer_scale_stage_lock:
+        if _layer_scale_stage is not None:
+            _layer_scale_stage.close()
+        _layer_scale_stage = None
 
 
 def _get_bounce_slots(min_bytes: int):
@@ -836,6 +1126,8 @@ class Prefill:
         self.registered = False
         self._pin_attempted = False
         self._pinned_nbytes = 0
+        self._registered_addrs = []
+        self._s2b = False
         if native is not None and os.environ.get('XTIER_PREFILL_FROM_SHARDS', '1') == '1':
             # Upload straight from the NUMA-bound CPU shards instead of keeping a second
             # full pinned copy of every CPU layer (~1.4 GB each). Bytes are identical.
@@ -867,12 +1159,19 @@ class Prefill:
             C.memmove(w.data_ptr(), ptr, w.numel() * w.element_size())
             self.weights.append(w)
 
+    def _refresh_shards(self):
+        """Refresh shard pointers and s2b state from native plan (after direct.finish() / compress_scales())."""
+        if self.shards is not None and self.native is not None and not self.registered:
+            self.shards = self.native.shards()
+            self._s2b = bool(self.native.scales_compressed())
+
     def ensure_registered(self) -> bool:
         global _pinned_bytes, _pin_exhausted
         if self.shards is None:
             return True
         if self.registered:
             return True
+        self._refresh_shards()
         if self._pin_attempted:
             return False
         if self.native is not None and os.environ.get('XTIER_LOCALIZE', '1') != '0':
@@ -882,7 +1181,8 @@ class Prefill:
             self._pin_attempted = True
             _warn_pin_fallback('XTIER_PREFILL_PIN=0')
             return False
-        need = sum(size for row in self.shards for _, size in row)
+        pin_pieces = (0, 1, 4) if self._s2b else (0, 1, 2, 3, 4, 5)
+        need = sum(row[p][1] for row in self.shards for p in pin_pieces)
         budget = _pin_budget_bytes()
         with _pin_lock:
             if _pin_exhausted:
@@ -896,7 +1196,8 @@ class Prefill:
         registered = []
         failed_rc = 0
         for row in self.shards:
-            for address, size in row:
+            for p in pin_pieces:
+                address, size = row[p]
                 rc = cudart.cudaHostRegister(address, size, 0)
                 if rc != 0:
                     failed_rc = rc
@@ -918,6 +1219,7 @@ class Prefill:
         with _pin_lock:
             _pinned_bytes += need
         self._pinned_nbytes = need
+        self._registered_addrs = registered
         self.registered = True
         self._pin_attempted = True
         return True
@@ -929,8 +1231,9 @@ class Prefill:
         if self.shards is not None:
             if self.registered:
                 torch.cuda.synchronize()
-                for row in self.shards:
-                    for address, _ in row: _runtime().cudaHostUnregister(address)
+                for address in self._registered_addrs:
+                    _runtime().cudaHostUnregister(address)
+                self._registered_addrs = []
                 with _pin_lock:
                     _pinned_bytes = max(0, _pinned_bytes - self._pinned_nbytes)
                 self._pinned_nbytes = 0
@@ -987,9 +1290,12 @@ class Prefill:
                 src_pinned = self.cold.is_pinned()
             else:
                 src_pinned = self.registered
+            s2b_here = (shards is self.shards) and self._s2b
             for node, row in enumerate(shards):
                 for (address, size), (index, first, rows, total, width) in zip(row, layout):
                     if indices is not None and index not in indices:
+                        continue
+                    if s2b_here and index in (2, 3):
                         continue
                     dst = slot[index].data_ptr() + d0 * total * width + (first + node * rows) * width
                     src_ptr = address + s0 * rows * width
@@ -998,8 +1304,24 @@ class Prefill:
                                                         rows * width, s1 - s0, 1, stream), 'cudaMemcpy2DAsync')
                     else:
                         _bounce_upload_2d(cudart, dst, total * width, src_ptr, rows * width, s1 - s0, stream)
+            if s2b_here and (indices is None or 2 in indices or 3 in indices):
+                cnt = s1 - s0
+                need_s13 = (indices is None or 2 in indices)
+                need_s2 = (indices is None or 3 in indices)
+                b13 = torch.empty((cnt, *self.shapes[2][1:]), dtype=torch.uint8, pin_memory=_pin_allowed()) if need_s13 else None
+                b2 = torch.empty((cnt, *self.shapes[3][1:]), dtype=torch.uint8, pin_memory=_pin_allowed()) if need_s2 else None
+                self.native.pack_chunk(s0, s1, up_first=up_first, interleave_scales=False,
+                                       s13=b13.data_ptr() if b13 is not None else 0,
+                                       s2=b2.data_ptr() if b2 is not None else 0)
+                if b13 is not None:
+                    _check(cudart.cudaMemcpyAsync(slot[2].data_ptr() + d0 * self.shapes[2][1] * self.shapes[2][2],
+                                                  b13.data_ptr(), b13.numel(), 1, stream), 'cudaMemcpyAsync')
+                if b2 is not None:
+                    _check(cudart.cudaMemcpyAsync(slot[3].data_ptr() + d0 * self.shapes[3][1] * self.shapes[3][2],
+                                                  b2.data_ptr(), b2.numel(), 1, stream), 'cudaMemcpyAsync')
+                _check(cudart.cudaStreamSynchronize(stream), 'cudaStreamSynchronize')
 
-    def run(self, x, out, ids, routing, m, k, stream, output_dtype=torch.bfloat16, cold_table=None):
+    def run(self, x, out, ids, routing, m, k, stream, output_dtype=torch.bfloat16, cold_table=None, prequant=None, add_to_out=False, out_scale=1.0):
         global _first_plan, _last_plan
         if self.learned_ring:
             first = _first_plan() if _first_plan is not None else None
@@ -1020,7 +1342,7 @@ class Prefill:
                 vids = torch.where(ids_t >= 0, self.cold.vmap[ids_t.clamp(min=0).long()].int(), ids_t)
             self._cold_ids = vids   # alive until the next call (the allocator reuses it in stream order)
             ids = vids.data_ptr()
-        retired = self._run(x, out, ids, routing, m, k, stream, output_dtype)
+        retired = self._run(x, out, ids, routing, m, k, stream, output_dtype, prequant=prequant, add_to_out=add_to_out, out_scale=out_scale)
         if retired:
             self.workspace_releases += 1
             # A first Triton specialization can leave cyclic compilation frames
@@ -1030,7 +1352,7 @@ class Prefill:
                 gc.collect()
                 self.workspace_gc_collections += 1
 
-    def _run(self, x, out, ids, routing, m, k, stream, output_dtype=torch.bfloat16):
+    def _run(self, x, out, ids, routing, m, k, stream, output_dtype=torch.bfloat16, prequant=None, add_to_out=False, out_scale=1.0):
         global _slots, _unpacked, _pending, _copy_stream
         if m < 1 or not 1 <= k <= 16:
             raise ValueError('Invalid prefill shape')
@@ -1039,7 +1361,7 @@ class Prefill:
         n_slots = 1 if n_chunks == 1 else 2
         unpacked = os.environ.get('XTIER_PREFILL_UNPACK', '0') == '1'
         if os.environ.get('XTIER_PREFILL_FP4') == '1' and self._fp4_ready(output_dtype):
-            return self._run_fp4(x, out, ids, routing, m, k, stream)
+            return self._run_fp4(x, out, ids, routing, m, k, stream, prequant=prequant, add_to_out=add_to_out, out_scale=out_scale)
         if os.environ.get('XTIER_PREFILL_MXFP8') == '1' and self._mxfp8_ready(output_dtype):
             return self._run_mxfp8(x, out, ids, routing, m, k, stream)
         if (os.environ.get('XTIER_PREFILL_OVERLAP') == '1' and unpacked and n_chunks > 1
@@ -1275,10 +1597,24 @@ class Prefill:
             self._fp4_ok = ok
         return ok and output_dtype == torch.bfloat16
 
+    def _fp4_dma_slab_ok(self) -> bool:
+        if self.cold is not None or self.shards is None or self.native is None:
+            return False
+        if os.environ.get('XTIER_PREFILL_FP4_PRESWIZZLE', '1') == '0':
+            return False
+        if os.environ.get('XTIER_PREFILL_DMA_SLAB', 'auto').strip().lower() == 'off':
+            return False
+        return ((2 * self.inter) % 128 == 0 and self.hidden % 128 == 0
+                and (self.hidden // self.scale_group) % 4 == 0 and (self.inter // self.scale_group) % 4 == 0)
+
     def _ensure_fp4_scales(self, compute):
-        """Lazily build a pinned host copy of all experts' [up; gate] CUTLASS-interleaved UE8M0 scales when experts
-        are static in RAM (cold is None). Eliminates all 3,840 per-chunk GPU scale-swizzle kernels on both streams."""
+        """Prepare FP4 scale upload path. Uses the fixed ring-buffered pinned host DMA slab by default (eliminating
+        the ~10.8-15.8 GiB full-model pinned scale copy); falls back to legacy per-layer copy only when
+        XTIER_PREFILL_DMA_SLAB=off."""
         if self.cold is not None or os.environ.get('XTIER_PREFILL_FP4_PRESWIZZLE', '1') == '0':
+            return None
+        if self._fp4_dma_slab_ok():
+            self.ensure_registered()
             return None
         swiz = getattr(self, '_fp4_swizzled_scales', None)
         if swiz is not None:
@@ -1309,11 +1645,95 @@ class Prefill:
 
     def _upload_chunk_fp4_dma(self, slot, e0, e1, stream):
         """Pure H2D DMA upload on _copy_stream (zero SM kernels on _copy_stream so Attention/GEMM never blocks PCIe
-        Copy Engine DMA). Uploads pre-swizzled scales when available and skips pool-resident expert weights."""
+        Copy Engine DMA). Uses C++ SWIZZLED_128x4 packing into the fixed ring-buffered pinned DMA slab when enabled,
+        avoiding both GPU scale-swizzle kernels and full-model pinned scale copies."""
+        n = e1 - e0
+        if self._fp4_dma_slab_ok():
+            self.ensure_registered()
+            mode = os.environ.get('XTIER_PREFILL_DMA_SLAB', 'auto').strip().lower()
+            use_full = (mode == 'full') or (mode == 'auto' and not self.registered)
+            use_stage = (mode == 'stage') or (mode == 'auto' and self.registered)
+            if use_stage:
+                stage = _get_layer_scale_stage(self.experts, self.slot_shapes)
+                if stage is not None:
+                    cudart = _runtime()
+                    sl = stage.get_slot(self)
+                    ext = torch.cuda.ExternalStream(stream)
+                    for idx, sh in ((2, sl.s13), (3, sl.s2)):
+                        nb = n * sh[0].numel()
+                        _check(cudart.cudaMemcpy2DAsync(slot[idx].data_ptr(), nb, sh.data_ptr() + e0 * sh[0].numel(),
+                                                        nb, nb, 1, 1, stream), 'cudaMemcpy2DAsync')
+                    sl.dma_ev.record(ext)
+                    sl.dma_used = True
+                    res = getattr(self, '_fp4_residency', None)
+                    pool = getattr(self.native, 'pool', None) if res is not None else None
+                    if pool is None:
+                        self._upload_chunk(slot, e0, e1, stream, up_first=True, indices=(0, 1))
+                        return (None, True)
+                    rslice = tuple(int(res[e]) for e in range(e0, e1))
+                    e = e0
+                    while e < e1:
+                        if rslice[e - e0] >= 0:
+                            e += 1
+                        else:
+                            f = e + 1
+                            while f < e1 and rslice[f - e0] < 0:
+                                f += 1
+                            self._upload_chunk([t[e - e0:] for t in slot], e, f, stream, up_first=True, indices=(0, 1))
+                            e = f
+                    return (rslice, True)
+            want_slabs = getattr(self, 'last_fp4_slots', 4)
+            ring = _get_fp4_dma_ring(self.slot_shapes, full=use_full, min_slabs=want_slabs)
+            if ring is None and use_full:
+                use_full = False
+                ring = _get_fp4_dma_ring(self.slot_shapes, full=False, min_slabs=want_slabs)
+            if ring is not None:
+                cudart = _runtime()
+                k = ring.cursor
+                ring.cursor = (k + 1) % ring.n_slabs
+                b_w13, b_w2, b_s13, b_s2 = ring.slabs[k]
+                ext = torch.cuda.ExternalStream(stream)
+                if use_full:
+                    ring.events[k].synchronize()
+                    self.native.pack_chunk(e0, e1, up_first=True, interleave_scales=True,
+                                           w13=b_w13.data_ptr(), w2=b_w2.data_ptr(),
+                                           s13=b_s13.data_ptr(), s2=b_s2.data_ptr())
+                    for idx, buf in enumerate((b_w13, b_w2, b_s13, b_s2)):
+                        nb = n * buf[0].numel()
+                        _check(cudart.cudaMemcpyAsync(slot[idx].data_ptr(), buf.data_ptr(), nb, 1, stream),
+                               'cudaMemcpyAsync')
+                    ring.events[k].record(ext)
+                    return (None, True)
+                # Issue weight DMA first so PCIe copy engine runs at full bandwidth while CPU decodes + swizzles scales.
+                res = getattr(self, '_fp4_residency', None)
+                pool = getattr(self.native, 'pool', None) if res is not None else None
+                rslice = None
+                if pool is None:
+                    self._upload_chunk(slot, e0, e1, stream, up_first=True, indices=(0, 1))
+                else:
+                    rslice = tuple(int(res[e]) for e in range(e0, e1))
+                    e = e0
+                    while e < e1:
+                        if rslice[e - e0] >= 0:
+                            e += 1
+                        else:
+                            f = e + 1
+                            while f < e1 and rslice[f - e0] < 0:
+                                f += 1
+                            self._upload_chunk([t[e - e0:] for t in slot], e, f, stream, up_first=True, indices=(0, 1))
+                            e = f
+                ring.events[k].synchronize()
+                self.native.pack_chunk(e0, e1, up_first=True, interleave_scales=True,
+                                       s13=b_s13.data_ptr(), s2=b_s2.data_ptr())
+                for idx, buf in ((2, b_s13), (3, b_s2)):
+                    nb = n * buf[0].numel()
+                    _check(cudart.cudaMemcpyAsync(slot[idx].data_ptr(), buf.data_ptr(), nb, 1, stream),
+                           'cudaMemcpyAsync')
+                ring.events[k].record(ext)
+                return (rslice, True)
         swiz = getattr(self, '_fp4_swizzled_scales', None) if self.cold is None else None
         pre_swiz = swiz is not None
         w_indices = (0, 1) if pre_swiz else None
-        n = e1 - e0
         if pre_swiz:
             cudart = _runtime()
             for idx, sh in ((2, swiz[0]), (3, swiz[1])):
@@ -1350,12 +1770,13 @@ class Prefill:
             n = len(rslice)
             i_half_b = self.inter * (self.hidden // 2)
             w2_b = self.hidden * (self.inter // 2)
-            if (pre_swiz and n <= 8 and pool is not None and cur_res is not None
+            if (pre_swiz and n <= 32 and pool is not None and cur_res is not None
                     and (i_half_b & 7) == 0 and (w2_b & 7) == 0
                     and pool.arena[0].dtype == torch.uint8 and pool.arena[0].is_contiguous()
                     and pool.arena[1].dtype == torch.uint8 and pool.arena[1].is_contiguous()
                     and slot[0].dtype == torch.uint8 and slot[1].dtype == torch.uint8):
-                pack = [0x3FFF] * 8
+                cap = 8 if n <= 8 else 32
+                pack = [0x3FFF] * cap
                 n_hit = 0
                 for i, r_prev in enumerate(rslice):
                     if r_prev >= 0:
@@ -1367,16 +1788,22 @@ class Prefill:
                             self._upload_chunk([t[i:] for t in slot], e0 + i, e0 + i + 1, raw, up_first=True,
                                                indices=w_indices)
                 if n_hit > 0:
-                    p0 = (1 << 62) | pack[0] | (pack[1] << 16) | (pack[2] << 32) | (pack[3] << 48)
-                    p1 = (1 << 62) | pack[4] | (pack[5] << 16) | (pack[6] << 32) | (pack[7] << 48)
+                    words = [(1 << 62) | pack[4 * g] | (pack[4 * g + 1] << 16)
+                             | (pack[4 * g + 2] << 32) | (pack[4 * g + 3] << 48) for g in range(cap // 4)]
                     i_half_q = i_half_b >> 3
                     w2_q = w2_b >> 3
                     grid_q = tr.cdiv(max(2 * i_half_q, w2_q), 1024)
                     with torch.cuda.stream(compute):
-                        _copy_pool_chunk8[(n, grid_q)](
-                            pool.arena[0].view(torch.int64), pool.arena[1].view(torch.int64),
-                            slot[0].view(torch.int64), slot[1].view(torch.int64),
-                            p0, p1, i_half_q, w2_q, 1024, num_warps=4)
+                        if cap == 8:
+                            _copy_pool_chunk8[(n, grid_q)](
+                                pool.arena[0].view(torch.int64), pool.arena[1].view(torch.int64),
+                                slot[0].view(torch.int64), slot[1].view(torch.int64),
+                                words[0], words[1], i_half_q, w2_q, 1024, num_warps=4)
+                        else:
+                            _copy_pool_chunk32[(n, grid_q)](
+                                pool.arena[0].view(torch.int64), pool.arena[1].view(torch.int64),
+                                slot[0].view(torch.int64), slot[1].view(torch.int64),
+                                *words, i_half_q, w2_q, 1024, num_warps=4)
                     self.pool_reused = getattr(self, 'pool_reused', 0) + n_hit
             else:
                 for i, r_prev in enumerate(rslice):
@@ -1538,7 +1965,7 @@ class Prefill:
         if gpu_s is not None:
             self._share_learn_gpu(tokens, skip, waits, gpu_s)
 
-    def _run_fp4(self, x, out, ids, routing, m, k, stream):
+    def _run_fp4(self, x, out, ids, routing, m, k, stream, prequant=None, add_to_out=False, out_scale=1.0):
         """XTIER_PREFILL_FP4=1 (SM100+/SM120, MXFP4, BF16 out, unit global scales): prefill through
         FlashInfer's CUTLASS fused MoE (MXFP4 weights x MXFP8 activations, block-32 UE8M0, the
         official reference's activation precision), as sglang's DSv4 path runs GPU-resident experts.
@@ -1566,13 +1993,32 @@ class Prefill:
         elif self.cold is not None:
             raw_slots = 4
         elif m < 2048:
-            raw_slots = 8
+            slot_bytes = sum(math.prod(s) for s in self.slot_shapes)
+            raw_slots = min(8, max(2, int(1.85 * (1 << 30)) // max(1, slot_bytes)))
         else:
             slot_bytes = sum(math.prod(s) for s in self.slot_shapes)
             held_bytes = (len(_slots) * slot_bytes) if (_slots is not None and _slots and _slots[0] is not None) else 0
-            avail_gib = (torch.cuda.mem_get_info()[0] + held_bytes) / (1 << 30)
-            raw_slots = 24 if avail_gib >= 9.0 else (20 if avail_gib >= 7.5 else 12)
+            avail_gib = (_cuda_avail_bytes() + held_bytes) / (1 << 30)
+            legacy = 24 if avail_gib >= 9.0 else (20 if avail_gib >= 7.5 else 12)
+            # Byte-budget cap: prevents 24 x CH=32 (13.4 GiB) OOM; keeps CH=32 at 2-4 slots while giving CH<=8
+            # 8-12 slots for deep cross-layer DMA pipelining without starving ws_cap=4096 or acc.
+            xq_bytes = 0 if prequant is not None else (m * H)
+            # Account for skewed/repetitive prompts where a single 8-expert chunk can attract up to ~m rows.
+            est_parts_rows = min(57344 if CH <= 8 else 65536, max(18432, m)) if m >= 32768 else min(
+                18432 if CH <= 8 else (32768 if CH <= 16 else 45056), max(8192, m))
+            ws_pad_gib = 0.65 if CH <= 8 else 0.75
+            guard_gib = 0.70 if CH <= 8 else 0.85
+            need_work_gib = (m * H * 4 + xq_bytes + est_parts_rows * H * 2) / (1 << 30) + ws_pad_gib
+            safe_slot_bytes = int(max(0.0, avail_gib - need_work_gib - guard_gib) * (1 << 30))
+            base_cap = (int(3.6 * (1 << 30)) if CH <= 8 else int(2.45 * (1 << 30))) if avail_gib >= 9.5 else (
+                (int(3.0 * (1 << 30)) if CH <= 8 else int(2.35 * (1 << 30))) if avail_gib >= 6.0 else
+                (int(1.8 * (1 << 30)) if CH <= 8 else int(1.85 * (1 << 30))))
+            max_bytes = min(base_cap, max(2 * slot_bytes, safe_slot_bytes))
+            raw_slots = min(legacy, max(2, max_bytes // max(1, slot_bytes)))
         n_slots = min(n_chunks, max(2, raw_slots))
+        self.last_fp4_slots = n_slots
+        _log_slots = (m >= 32768 and os.environ.get('XTIER_DS_LAYER_MAJOR_PROFILE', '0') == '1'
+                      and self.order == 0)
         with _lock, torch.cuda.stream(torch.cuda.ExternalStream(stream)):
             compute = torch.cuda.current_stream()
             if torch.cuda.is_current_stream_capturing():
@@ -1606,10 +2052,21 @@ class Prefill:
                     target = None
                 if target is not None:
                     target._fp4_residency = None
-                # Ensure pre-swizzled pinned scales exist for self and target before issuing DMA uploads.
-                self._ensure_fp4_scales(compute)
-                if target is not None:
-                    target._ensure_fp4_scales(compute)
+                # Ensure pre-swizzled pinned scales exist for self and asynchronously pre-pack target's scales
+                # in the background double-buffered stage (0.79 GiB total vs 10.8 GiB legacy) while self runs GPU MoE.
+                if self._fp4_dma_slab_ok():
+                    self.ensure_registered()
+                    _slab_mode = os.environ.get('XTIER_PREFILL_DMA_SLAB', 'auto').strip().lower()
+                    if (_slab_mode == 'stage') or (_slab_mode == 'auto' and self.registered):
+                        _st = _get_layer_scale_stage(self.experts, self.slot_shapes)
+                        if _st is not None:
+                            _cur_st_slot = _st.ensure_ready(self, exclude_plan=target)
+                            if target is not None and target._fp4_dma_slab_ok():
+                                _st.prefetch_async(target, exclude_slot=_cur_st_slot)
+                else:
+                    self._ensure_fp4_scales(compute)
+                    if target is not None:
+                        target._ensure_fp4_scales(compute)
                 if (_slots is None or len(_slots) != n_slots
                         or _slot_res is None or len(_slot_res) != n_slots
                         or _slot_free_ev is None or len(_slot_free_ev) != n_slots):
@@ -1689,7 +2146,7 @@ class Prefill:
                     if slot not in used:
                         refill(slot)
 
-                x_t = _device_tensor(x, (m, H), torch.bfloat16)
+                x_t = _device_tensor(x, (m, H), torch.bfloat16) if x else None
                 ids_t = _device_tensor(ids, (m, k), torch.int32)
                 w_t = _device_tensor(routing, (m, k), torch.float32)
                 if k <= 16:
@@ -1715,7 +2172,7 @@ class Prefill:
                                 skip.add(j)
                             self.chunks_skipped += 1
                     share = None
-                    if cpu_share() and self.native is not None and n_chunks > 1:
+                    if x_t is not None and cpu_share() and self.native is not None and n_chunks > 1:
                         ram_chunks = (self.cold.C // CH) if (self.cold is not None and self.cold.vexpert is not None) else n_chunks
                         blocked = set(range(ram_chunks, n_chunks)) if ram_chunks < n_chunks else None
                         waits = n_chunks - len(issued)
@@ -1803,7 +2260,21 @@ class Prefill:
                     xq_dtype = torch.float8_e4m3fn
                 limit = (torch.full((CH,), self.swiglu_limit, dtype=torch.float32, device='cuda')
                          if self.swiglu_limit > 0 else None)
-                cap = max(256, int(os.environ.get('XTIER_PREFILL_FP4_ROWS', '8192')))
+                env_fp4_rows = os.environ.get('XTIER_PREFILL_FP4_ROWS')
+                if env_fp4_rows:
+                    cap = max(256, int(env_fp4_rows))
+                else:
+                    avail_ws_gib = _cuda_avail_bytes() / (1 << 30)
+                    xq_extra = 0 if (prequant is not None and not is_nvfp4) else (m * H * 33 // 32)
+                    est_parts = min(18432 if CH <= 8 else (32768 if CH <= 16 else 45056), max(8192, m))
+                    need_4k_gib = (m * H * 4 + xq_extra + est_parts * H * 2) / (1 << 30) + 0.72
+                    need_8k_gib = need_4k_gib + 1.55
+                    if m >= 32768 and avail_ws_gib < need_4k_gib:
+                        cap = 2048
+                    elif m >= 32768 and avail_ws_gib < need_8k_gib:
+                        cap = 4096
+                    else:
+                        cap = 8192
                 calls = []
                 for j in range(n_chunks):
                     if j in skip:
@@ -1827,10 +2298,17 @@ class Prefill:
                     workspace = torch.empty(self._fp4_ws_bytes, dtype=torch.uint8, device='cuda')
                 else:
                     workspace = None
+                if _log_slots:
+                    logger.info('xtier prefill fp4 slots: m=%d CH=%d n_chunks=%d n_slots=%d prequant=%d ws_cap=%d ws_mib=%.1f avail_gib=%.2f',
+                                m, CH, n_chunks, n_slots, int(prequant is not None), cap,
+                                (self._fp4_ws_bytes / (1 << 20)) if workspace is not None else 0.0,
+                                _cuda_avail_bytes() / (1 << 30))
                 _flush_deferred_gpu_learn(sync=False)
                 fast_glue = max_nr > 0 and H % 32 == 0 and os.environ.get('XTIER_PREFILL_FP4_FAST_GLUE', '1') != '0'
                 if fast_glue:
-                    if is_nvfp4:
+                    if prequant is not None and not is_nvfp4:
+                        xq_all, xsf_all = prequant
+                    elif is_nvfp4:
                         q_kw = {'nvfp4_4over6': cfg_4o6} if cfg_4o6 is not None else {}
                         xq_all, xsf_all = nvfp4_quantize(x_t, gs1_t, sfLayout=SfLayout.layout_linear, **q_kw)
                     else:
@@ -1853,17 +2331,21 @@ class Prefill:
                     if env_band:
                         band_cap = max(max_nr, int(env_band))
                     elif total_gpu > 65536:
-                        avail_gib = torch.cuda.mem_get_info()[0] / (1 << 30)
+                        avail_gib = _cuda_avail_bytes() / (1 << 30)
                         need_1_gib = total_gpu * H * 2 / (1 << 30)
                         if need_1_gib <= avail_gib - 4.5:
                             band_cap = max(max_nr, total_gpu)
                         else:
                             acc_gib = m * H * 4 / (1 << 30)
-                            budget_gib = max(0.0, avail_gib - acc_gib - 4.5)
+                            budget_gib = max(0.0, avail_gib - acc_gib - 0.90)
                             fit_rows = int(budget_gib * (1 << 30) // (H * 2))
-                            band_cap = max(max_nr, max(65536, (fit_rows // 65536) * 65536))
+                            floor_rows = (16384 if CH <= 8 else 32768) if avail_gib < 5.0 else 65536
+                            band_cap = max(max_nr, max(floor_rows, (fit_rows // floor_rows) * floor_rows))
+                            if avail_gib < 4.5:
+                                band_cap = min(band_cap, max(max_nr, 24576 if CH <= 8 else 32768))
                     else:
-                        band_cap = max(max_nr, 65536)
+                        avail_gib = _cuda_avail_bytes() / (1 << 30)
+                        band_cap = max(max_nr, (16384 if CH <= 8 else 32768) if avail_gib < 5.0 else 65536)
                     bands = []  # [(r_start, r_end, last_chunk_j), ...]
                     if total_gpu > 0:
                         b_start = 0
@@ -1879,8 +2361,11 @@ class Prefill:
                         if total_gpu > b_start:
                             bands.append((b_start, total_gpu, last_j))
                     max_band = max((b1 - b0 for b0, b1, _ in bands), default=1)
-                    parts_buf = torch.empty((max_band, H), dtype=torch.bfloat16, device='cuda')
+                    need_b = (m * H * 4 if len(bands) > 1 else 0) + max_band * H * 2
+                    if need_b > torch.cuda.mem_get_info()[0] - (128 << 20):
+                        torch.cuda.empty_cache()
                     acc = torch.empty((m, H), dtype=torch.float32, device='cuda') if len(bands) > 1 else None
+                    parts_buf = torch.empty((max_band, H), dtype=torch.bfloat16, device='cuda')
                     roff = torch.zeros(m + 1, dtype=torch.int32, device='cuda')
                     rc = torch.empty(m, dtype=torch.int32, device='cuda')
                     band_by_last_j = {lj: (idx, b0, b1) for idx, (b0, b1, lj) in enumerate(bands)}
@@ -2014,15 +2499,25 @@ class Prefill:
                             parts_buf, perm, roff, acc if acc is not None else parts_buf,
                             cpu_dev if has_cpu else parts_buf, cpu_idx if has_cpu else roff,
                             Pointer(out, torch.bfloat16),
-                            b_idx == 0, True, has_cpu, 512, H, num_warps=8)
+                            b_idx == 0, True, has_cpu, 512, H, bool(add_to_out), float(out_scale), num_warps=8)
                     else:
                         _reduce_band[(m, tr.cdiv(H, 512))](
                             parts_buf, roff, roff, parts_buf,
                             cpu_dev if has_cpu else parts_buf, cpu_idx if has_cpu else roff,
                             Pointer(out, torch.bfloat16),
-                            True, True, has_cpu, 512, H, num_warps=8)
+                            True, True, has_cpu, 512, H, bool(add_to_out), float(out_scale), num_warps=8)
                 else:
-                    _emit[(m, tr.cdiv(H, 256))](acc, Pointer(out, torch.bfloat16), 256, H)
+                    if add_to_out or out_scale != 1.0:
+                        out_t = _device_tensor(out, (m, H), torch.bfloat16)
+                        routed = acc.to(torch.bfloat16)
+                        if out_scale != 1.0:
+                            routed.mul_(float(out_scale))
+                        if add_to_out:
+                            out_t.add_(routed)
+                        else:
+                            out_t.copy_(routed)
+                    else:
+                        _emit[(m, tr.cdiv(H, 256))](acc, Pointer(out, torch.bfloat16), 256, H)
 
                 if cross:
                     cross.sort(key=lambda t: t[0])

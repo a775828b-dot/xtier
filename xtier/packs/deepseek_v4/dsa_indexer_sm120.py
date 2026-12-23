@@ -86,16 +86,14 @@ def decode_enabled() -> bool:
     return enabled() and os.environ.get('XTIER_DS_SM120_INDEXER_DECODE', '1') != '0'
 
 
-def _csrc_dir() -> Path:
-    """Prefer upstream FlashInfer's sm120_dsa_indexer/csrc if shipped; otherwise use the vendored copy."""
-    try:
-        import flashinfer.experimental.sm120_dsa_indexer as fi_mod
+def cert_prune_enabled() -> bool:
+    # Opt-in ('1'): on real DS4.1 64-key (128-tok) pages high-freq RoPE wraps ~20x so survival is ~100%;
+    # clustered/low-rotation workloads see 6.37x bit-identical speedup (tests/dsa_cert_prune_check.py).
+    return enabled() and os.environ.get('XTIER_DS_CERT_PRUNE', '0') != '0'
 
-        upstream = Path(fi_mod.__file__).resolve().parent / 'csrc'
-        if (upstream / 'binding.cu').is_file():
-            return upstream
-    except Exception:
-        pass
+
+def _csrc_dir() -> Path:
+    """Always bind vendored SM120 DSA indexer CUDA sources (includes Wave C2 lossless cert pruning)."""
     return _VENDORED_CSRC
 
 
@@ -314,7 +312,16 @@ def ragged_mxfp4_topk(
         if classes & (classes - 1):
             row_classes = torch.empty((num_rows + 255) // 256, **i32)
 
-    _module().run(
+    cert_c = cert_r = live_tiles = None
+    if scan and cert_prune_enabled() and k.shape[0] <= 1048576:
+        num_cert_pages = (k.shape[0] + 63) // 64
+        max_tiles = (k.shape[0] + 127) // 128
+        sr_qblocks = (sr + block_q - 1) // block_q
+        cert_c = torch.empty((num_cert_pages, 128), dtype=torch.uint8, device=dev)
+        cert_r = torch.empty((num_cert_pages, 4), **f32)
+        live_tiles = torch.empty((sr_qblocks, max_tiles), dtype=torch.uint16, device=dev)
+        _module().build_ragged_certs(k, k_scale, 0, cert_c, cert_r)
+    _module().run_certified(
         q,
         k,
         k_scale,
@@ -348,6 +355,9 @@ def ragged_mxfp4_topk(
         int(classes),
         bool(scan),
         _pdl_enabled(dev),
+        cert_c,
+        cert_r,
+        live_tiles,
     )
     return out
 

@@ -75,8 +75,9 @@ def _renorm(original, next_token_logits, sampling_info, use_rejection_sampling, 
 
 
 def install(registry, hook_type):
-    from xtier.packs.speculative import dspark_online, dspark_truncate, recall, thinking_grammar
+    from xtier.packs.speculative import dspark_online, dspark_superblock, dspark_truncate, recall, thinking_grammar
 
+    dspark_superblock.install(registry, hook_type)
     dspark_truncate.install(registry, hook_type)
     dspark_online.install(registry, hook_type)
     thinking_grammar.install(registry, hook_type)

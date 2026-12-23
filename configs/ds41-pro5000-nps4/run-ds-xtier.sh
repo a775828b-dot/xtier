@@ -55,8 +55,15 @@ if [ "${DSPARK:-0}" = 1 ]; then
   export SGLANG_OPT_FREEZE_ENV_READS=${SGLANG_OPT_FREEZE_ENV_READS:-1}
   export SGLANG_OPT_SMALL_FIELD_COPY_VECTORIZED=${SGLANG_OPT_SMALL_FIELD_COPY_VECTORIZED:-1}
   export SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING=${SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING:-1}
-  SPEC=(--speculative-draft-model-path $P/draft --speculative-algorithm DSPARK --speculative-dspark-block-size 5
-        --speculative-num-draft-tokens 6 --speculative-dspark-sps-table-path "${SPS_TABLE:-$(cd "$(dirname "$0")" && pwd)/sps-table.json}")
+  if [ "${SGLANG_RAGGED_VERIFY_MODE}" = "compact" ] && [ "${XTIER_DSPARK_SUPERBLOCK:-1}" != "0" ]; then
+    DSPARK_VERIFY_GAMMA=${DSPARK_VERIFY_GAMMA:-11}
+    DSPARK_VERIFY_STRIDE=${DSPARK_VERIFY_STRIDE:-12}
+  else
+    DSPARK_VERIFY_GAMMA=${DSPARK_VERIFY_GAMMA:-5}
+    DSPARK_VERIFY_STRIDE=${DSPARK_VERIFY_STRIDE:-6}
+  fi
+  SPEC=(--speculative-draft-model-path $P/draft --speculative-algorithm DSPARK --speculative-dspark-block-size "$DSPARK_VERIFY_GAMMA"
+        --speculative-num-draft-tokens "$DSPARK_VERIFY_STRIDE" --speculative-dspark-sps-table-path "${SPS_TABLE:-$(cd "$(dirname "$0")" && pwd)/sps-table.json}")
   # Since v0.2.1 padded compact verify rows skip all 40 layers of CPU/GPU MoE via active_flags; omitting
   # --speculative-dspark-align-verify-tokens-to-graph-tier avoids inflating low-confidence prose tails into
   # random cold CPU experts (+3.7% c=1, +4.7-8.4% mixed_c4, +4.1% prose_c4 in ABBA with monotone sps-table).

@@ -37,6 +37,18 @@ def attach_shared(result, self, *args, **kwargs):
 
 
 def draft_project(original, hidden, lm_head):
+    packed_fp4 = getattr(lm_head, '_xtier_draft_fp4', None)
+    if packed_fp4 is not None:
+        mm_fn, b_prep, sf_prep, alpha_prep, v, h = packed_fp4
+        x2d = hidden.reshape(-1, h)
+        if x2d.shape[0] == 0:
+            return torch.empty((*hidden.shape[:-1], v), dtype=torch.bfloat16, device=x2d.device)
+        if x2d.dtype != torch.bfloat16:
+            x2d = x2d.to(torch.bfloat16)
+        if not x2d.is_contiguous():
+            x2d = x2d.contiguous()
+        out = mm_fn(x2d, b_prep, sf_prep, alpha_prep, backend='cute-dsl', out_dtype=torch.bfloat16, block_size=16)
+        return out.view(*hidden.shape[:-1], v)
     packed = getattr(lm_head, '_xtier_draft_fp8', None)
     if packed is None:
         return original(hidden, lm_head)
@@ -48,8 +60,12 @@ def draft_project(original, hidden, lm_head):
     return out.view(*hidden.shape[:-1], qweight.shape[0])
 
 
-def install(registry, hook_type, draft_model: str):
-    registry.register(f'{draft_model}.attach_shared_modules', attach_shared, hook_type.AFTER)
+def register_project(registry, hook_type):
     if registry not in _installed:
         _installed.add(registry)
         registry.register(DRAFT_PROJECT, draft_project, hook_type.AROUND)
+
+
+def install(registry, hook_type, draft_model: str):
+    registry.register(f'{draft_model}.attach_shared_modules', attach_shared, hook_type.AFTER)
+    register_project(registry, hook_type)

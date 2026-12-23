@@ -23,6 +23,7 @@
 #include "decode_scan.cuh"
 #include "decode_select_long.cuh"
 #include "sm120_dsa_indexer.cuh"
+#include "cert_prune.cuh"
 #include "tvm_ffi_utils.h"
 
 using tvm::ffi::Optional;
@@ -233,15 +234,17 @@ void dispatch_score(const ScoreParams& p, const ScoreInputs& in, int num_heads, 
 // the caller's scratch (_api.py sizes them); res_cap, res_bound and
 // res_classes describe the resident classes the call may need, run_scan
 // whether some row may be longer than the last class.
-void Run(TensorView q, TensorView k, TensorView k_scale, TensorView w, TensorView cu_seqlens_q,
-         TensorView cu_seqlens_k, Optional<TensorView> q_causal_offsets, int64_t ratio,
-         int64_t top_k, int64_t capacity, int64_t target, TensorView row_ks, TensorView row_ke,
-         TensorView tau, TensorView count, TensorView sample, TensorView cand_score,
-         TensorView cand_id, TensorView fallback_rows, TensorView fallback_count,
-         TensorView indices, Optional<TensorView> scores, TensorView tile_prefix,
-         TensorView exact_state, TensorView sample_slots, Optional<TensorView> q_sf,
-         Optional<TensorView> res_scratch, Optional<TensorView> row_classes, int64_t res_cap,
-         int64_t res_bound, int64_t res_classes, bool run_scan, bool enable_pdl) {
+void RunImpl(TensorView q, TensorView k, TensorView k_scale, TensorView w, TensorView cu_seqlens_q,
+             TensorView cu_seqlens_k, Optional<TensorView> q_causal_offsets, int64_t ratio,
+             int64_t top_k, int64_t capacity, int64_t target, TensorView row_ks, TensorView row_ke,
+             TensorView tau, TensorView count, TensorView sample, TensorView cand_score,
+             TensorView cand_id, TensorView fallback_rows, TensorView fallback_count,
+             TensorView indices, Optional<TensorView> scores, TensorView tile_prefix,
+             TensorView exact_state, TensorView sample_slots, Optional<TensorView> q_sf,
+             Optional<TensorView> res_scratch, Optional<TensorView> row_classes, int64_t res_cap,
+             int64_t res_bound, int64_t res_classes, bool run_scan, bool enable_pdl,
+             Optional<TensorView> cert_centroids, Optional<TensorView> cert_radii,
+             Optional<TensorView> cert_live_tiles) {
   const bool fp4 = q_sf.has_value();
   const int64_t row_bytes = fp4 ? kHeadDim / 2 : kHeadDim;
   if (fp4) {
@@ -496,6 +499,44 @@ void Run(TensorView q, TensorView k, TensorView k_scale, TensorView w, TensorVie
     sp.num_units = q_blocks;
     sp.tile_prefix = ptr<const int32_t>(tile_prefix);
     sp.num_qblocks = q_blocks;
+    sp.live_tiles = nullptr;
+    sp.live_stride = 0;
+    if (fp4 && cert_centroids.has_value() && cert_radii.has_value() && cert_live_tiles.has_value()) {
+      const TensorView& cc = cert_centroids.value();
+      const TensorView& cr = cert_radii.value();
+      const TensorView& cl = cert_live_tiles.value();
+      const int max_tiles = (num_keys + kBlockKV - 1) / kBlockKV;
+      const int live_stride = static_cast<int>(cl.size(1));
+      if (cl.size(0) >= q_blocks && live_stride >= max_tiles && max_tiles <= kCertMaxTiles) {
+        CertFilterParams cfp{};
+        cfp.q = static_cast<const uint8_t*>(cin.q);
+        cfp.q_sf = static_cast<const uint32_t*>(cin.q_sf);
+        cfp.w = static_cast<const float*>(cin.w);
+        cfp.tau = ptr<const float>(tau);
+        cfp.row_ks = row_ks_p;
+        cfp.row_ke = row_ke_p;
+        cfp.centroids_fp8 = ptr<const uint8_t>(cc);
+        cfp.radii = reinterpret_cast<const float4*>(cr.data_ptr());
+        cfp.live_tiles = reinterpret_cast<uint16_t*>(cl.data_ptr());
+        cfp.tile_prefix = ptr<int32_t>(tile_prefix);
+        cfp.num_rows = num_rows;
+        cfp.num_qblocks = q_blocks;
+        cfp.num_cert_pages = static_cast<int>(cc.size(0));
+        cfp.live_stride = live_stride;
+        cfp.res_cap = scan_cap;
+        if (num_heads == 32) {
+          launch_ex(cert_filter_scan_kernel<32>, q_blocks, 256, 0, stream, enable_pdl, false, cfp);
+        } else {
+          launch_ex(cert_filter_scan_kernel<64>, q_blocks, 256, 0, stream, enable_pdl, false, cfp);
+        }
+        check_launch("cert filter scan");
+        launch_ex(cert_tile_prefix_sum_kernel, 1, 1024, 0, stream, enable_pdl, false,
+                  ptr<int32_t>(tile_prefix), q_blocks);
+        check_launch("cert tile prefix");
+        sp.live_tiles = cfp.live_tiles;
+        sp.live_stride = live_stride;
+      }
+    }
     sp.fin_p = fp;
     sp.fin_p.fallback_rows = fb_rows;
     sp.fin_p.fallback_count = fb_count;
@@ -511,6 +552,8 @@ void Run(TensorView q, TensorView k, TensorView k_scale, TensorView w, TensorVie
     sp.unit_rows = fb_rows;
     sp.num_unit_rows = fb_count;
     sp.tile_prefix = nullptr;
+    sp.live_tiles = nullptr;
+    sp.live_stride = 0;
     sp.xs = xs;
     sp.fin_p = fp;
     sp.fin_p.fallback_rows = fb_rows + num_rows;  // stays empty: the exact path always fits
@@ -522,6 +565,58 @@ void Run(TensorView q, TensorView k, TensorView k_scale, TensorView w, TensorVie
   };
   for (int row0 = 0; row0 < num_rows; row0 += chunk_rows)
     scan_chunk(row0, std::min(chunk_rows, num_rows - row0));
+}
+
+void Run(TensorView q, TensorView k, TensorView k_scale, TensorView w, TensorView cu_seqlens_q,
+         TensorView cu_seqlens_k, Optional<TensorView> q_causal_offsets, int64_t ratio,
+         int64_t top_k, int64_t capacity, int64_t target, TensorView row_ks, TensorView row_ke,
+         TensorView tau, TensorView count, TensorView sample, TensorView cand_score,
+         TensorView cand_id, TensorView fallback_rows, TensorView fallback_count,
+         TensorView indices, Optional<TensorView> scores, TensorView tile_prefix,
+         TensorView exact_state, TensorView sample_slots, Optional<TensorView> q_sf,
+         Optional<TensorView> res_scratch, Optional<TensorView> row_classes, int64_t res_cap,
+         int64_t res_bound, int64_t res_classes, bool run_scan, bool enable_pdl) {
+  RunImpl(q, k, k_scale, w, cu_seqlens_q, cu_seqlens_k, q_causal_offsets, ratio, top_k, capacity,
+          target, row_ks, row_ke, tau, count, sample, cand_score, cand_id, fallback_rows,
+          fallback_count, indices, scores, tile_prefix, exact_state, sample_slots, q_sf,
+          res_scratch, row_classes, res_cap, res_bound, res_classes, run_scan, enable_pdl,
+          Optional<TensorView>{}, Optional<TensorView>{}, Optional<TensorView>{});
+}
+
+void RunCertified(TensorView q, TensorView k, TensorView k_scale, TensorView w,
+                  TensorView cu_seqlens_q, TensorView cu_seqlens_k,
+                  Optional<TensorView> q_causal_offsets, int64_t ratio, int64_t top_k,
+                  int64_t capacity, int64_t target, TensorView row_ks, TensorView row_ke,
+                  TensorView tau, TensorView count, TensorView sample, TensorView cand_score,
+                  TensorView cand_id, TensorView fallback_rows, TensorView fallback_count,
+                  TensorView indices, Optional<TensorView> scores, TensorView tile_prefix,
+                  TensorView exact_state, TensorView sample_slots, Optional<TensorView> q_sf,
+                  Optional<TensorView> res_scratch, Optional<TensorView> row_classes,
+                  int64_t res_cap, int64_t res_bound, int64_t res_classes, bool run_scan,
+                  bool enable_pdl, Optional<TensorView> cert_centroids,
+                  Optional<TensorView> cert_radii, Optional<TensorView> cert_live_tiles) {
+  RunImpl(q, k, k_scale, w, cu_seqlens_q, cu_seqlens_k, q_causal_offsets, ratio, top_k, capacity,
+          target, row_ks, row_ke, tau, count, sample, cand_score, cand_id, fallback_rows,
+          fallback_count, indices, scores, tile_prefix, exact_state, sample_slots, q_sf,
+          res_scratch, row_classes, res_cap, res_bound, res_classes, run_scan, enable_pdl,
+          cert_centroids, cert_radii, cert_live_tiles);
+}
+
+void BuildRaggedCerts(TensorView k, TensorView k_scale, int64_t first_page, TensorView centroids,
+                      TensorView radii) {
+  CHECK_CONTIGUOUS(k);
+  CHECK_CONTIGUOUS(k_scale);
+  CHECK_CONTIGUOUS(centroids);
+  CHECK_CONTIGUOUS(radii);
+  const int num_keys = static_cast<int>(k.size(0));
+  const int total_pages = static_cast<int>(centroids.size(0));
+  const int fp = static_cast<int>(first_page);
+  if (total_pages <= fp) return;
+  cudaStream_t stream = get_stream(k.device());
+  build_ragged_page_certs_kernel<<<total_pages - fp, 128, 0, stream>>>(
+      ptr<const uint8_t>(k), ptr<const uint32_t>(k_scale), num_keys, fp, ptr<uint8_t>(centroids),
+      reinterpret_cast<float4*>(radii.data_ptr()));
+  check_launch("build ragged certs");
 }
 
 namespace {
@@ -852,6 +947,8 @@ int64_t DecodeRowSelKeys() { return kRowSelKeys; }
 }  // namespace flashinfer::sm120_dsa_indexer
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, flashinfer::sm120_dsa_indexer::Run);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(run_certified, flashinfer::sm120_dsa_indexer::RunCertified);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(build_ragged_certs, flashinfer::sm120_dsa_indexer::BuildRaggedCerts);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(run_decode, flashinfer::sm120_dsa_indexer::RunDecode);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(decode_long_words, flashinfer::sm120_dsa_indexer::DecodeLongWords);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(decode_row_sel_keys, flashinfer::sm120_dsa_indexer::DecodeRowSelKeys);

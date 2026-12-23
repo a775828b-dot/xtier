@@ -151,6 +151,7 @@ def _probe_and_chain_one(
     PROBE_C: tl.constexpr,
     HAS_OW: tl.constexpr,
     HAS_CONF: tl.constexpr,
+    HAS_CUR_CONF: tl.constexpr = True,
 ):
     """Run zero-sync GPU suffix propose_after for request b; returns 1 if any draft token was overwritten."""
     zero_i32 = tl.full((), 0, tl.int32)
@@ -229,7 +230,7 @@ def _probe_and_chain_one(
                         # On confidence-equipped drafters (DSpark/DFly2), do not clobber already
                         # >=0.90-confident neural predictions unless we have a strong >=10-token match.
                         conf_ok = one_i32
-                        if HAS_CONF:
+                        if HAS_CONF and HAS_CUR_CONF:
                             if ml < 10:
                                 if tl.load(conf_ptr + p).to(tl.float32) >= 0.90:
                                     conf_ok = zero_i32
@@ -289,6 +290,7 @@ def _suffix_propose_after_kernel(
     HAS_SKIP: tl.constexpr,
     HAS_OW: tl.constexpr,
     HAS_CONF: tl.constexpr,
+    HAS_CUR_CONF: tl.constexpr = True,
 ):
     b = tl.program_id(0)
     if b >= bs:
@@ -323,6 +325,7 @@ def _suffix_propose_after_kernel(
         PROBE_C=PROBE_C,
         HAS_OW=HAS_OW,
         HAS_CONF=HAS_CONF,
+        HAS_CUR_CONF=HAS_CUR_CONF,
     )
 
 
@@ -470,6 +473,135 @@ def onehot_masked(
         BLOCK_V=4096,
     )
 
+
+
+@triton.jit
+def _stochastic_sam_mix_kernel(
+    LOGITS,
+    OVERWRITE,
+    SAM_TOKENS,
+    NEURAL_TOKENS,
+    OUT_TOKENS,
+    TEMPS,
+    GREEDY_MASK,
+    COINS,
+    stride_b,
+    stride_g,
+    ow_stride_b,
+    sam_stride_b,
+    neural_stride_b,
+    out_stride_b,
+    coin_stride_b,
+    V,
+    ALPHA,
+    BLOCK_V: tl.constexpr,
+):
+    """Exact TVD=0 causal mixture q_mix = (1 - alpha_eff) * softmax(z / T) + alpha_eff * e_{t_sam}.
+
+    Algebraic identity: shifting only the single scalar entry z[t_sam] to z_stored (already quantized to
+    LOGITS.dtype, e.g. BF16 or FP32) changes the partition function by (1 + delta) where
+      delta = exp(z_stored / T - lse) - q_t >= 0,
+    so softmax(z_new / T) == (1 - alpha_eff) * q_neural + alpha_eff * e_{t_sam} IDENTICALLY with
+      alpha_eff = delta / (1 + delta).
+    Drawing the causal coin with exact alpha_eff (after BF16 rounding!) guarantees TVD == 0.000000 even in
+    BF16 at small temperature T.
+    """
+    b = tl.program_id(0)
+    j = tl.program_id(1)
+    if tl.load(OVERWRITE + b * ow_stride_b + j) == 0:
+        return
+    is_greedy = tl.load(GREEDY_MASK + b)
+    T = tl.load(TEMPS + b).to(tl.float32)
+    sam_tok = tl.load(SAM_TOKENS + b * sam_stride_b + j).to(tl.int64)
+    sam_tok = tl.maximum(0, tl.minimum(sam_tok, V - 1))
+    if is_greedy != 0 or T <= 1e-6:
+        tl.store(OUT_TOKENS + b * out_stride_b + j, sam_tok.to(OUT_TOKENS.dtype.element_ty))
+        return
+
+    inv_T = 1.0 / T
+    row = LOGITS + b.to(tl.int64) * stride_b + j.to(tl.int64) * stride_g
+    m_max = tl.full((), -1e30, tl.float32)
+    for v in range(0, V, BLOCK_V):
+        offs = v + tl.arange(0, BLOCK_V)
+        mask = offs < V
+        zv = tl.load(row + offs, mask=mask, other=-1e30).to(tl.float32) * inv_T
+        zv = tl.where(mask & (zv > -1e30), zv, -1e30)
+        m_max = tl.maximum(m_max, tl.max(zv, axis=0))
+    s_exp = tl.full((), 0.0, tl.float32)
+    for v in range(0, V, BLOCK_V):
+        offs = v + tl.arange(0, BLOCK_V)
+        mask = offs < V
+        zv = tl.load(row + offs, mask=mask, other=-1e30).to(tl.float32) * inv_T
+        valid = mask & (zv > -1e29)
+        s_exp = s_exp + tl.sum(tl.where(valid, tl.exp(zv - m_max), 0.0), axis=0)
+    lse = m_max + tl.log(tl.maximum(s_exp, 1e-38))
+    z_t_raw = tl.load(row + sam_tok).to(tl.float32)
+    z_t = z_t_raw * inv_T
+    q_t = tl.where(z_t > -1e29, tl.exp(z_t - lse), 0.0)
+    odds = ALPHA / (1.0 - ALPHA)
+    new_z_t = T * (lse + tl.log(q_t + odds))
+    # Round to LOGITS dtype first, store, and derive exact alpha_eff from the stored value so TVD == 0 even in BF16!
+    z_stored_typed = new_z_t.to(LOGITS.dtype.element_ty)
+    z_stored = z_stored_typed.to(tl.float32)
+    if z_stored < z_t_raw:
+        z_stored_typed = z_t_raw.to(LOGITS.dtype.element_ty)
+        z_stored = z_stored_typed.to(tl.float32)
+    tl.store(row + sam_tok, z_stored_typed)
+
+    delta = tl.maximum(0.0, tl.exp(z_stored * inv_T - lse) - q_t)
+    alpha_eff = delta / (1.0 + delta)
+    u = tl.load(COINS + b * coin_stride_b + j).to(tl.float32)
+    chosen = tl.where(u < alpha_eff, sam_tok, tl.load(NEURAL_TOKENS + b * neural_stride_b + j).to(tl.int64))
+    tl.store(OUT_TOKENS + b * out_stride_b + j, chosen.to(OUT_TOKENS.dtype.element_ty))
+
+
+def stochastic_sam_mix(
+    logits: Optional[torch.Tensor],
+    overwrite: torch.Tensor,
+    sam_tokens: torch.Tensor,
+    neural_tokens: torch.Tensor,
+    out_tokens: torch.Tensor,
+    temperatures: Optional[torch.Tensor],
+    greedy_mask: Optional[torch.Tensor],
+    *,
+    alpha: float = 0.75,
+) -> None:
+    """Apply exact TVD=0 causal mixture q_mix = (1-alpha_eff)*q_neural + alpha_eff*e_{t_sam} on neural-backed slots."""
+    if logits is None or logits.dim() != 3 or temperatures is None or greedy_mask is None:
+        return
+    bs, g = int(sam_tokens.shape[0]), int(sam_tokens.shape[1])
+    if bs <= 0 or g <= 0 or logits.shape[0] < bs or logits.shape[1] < g:
+        return
+    a = float(alpha)
+    if a >= 0.999:
+        out_tokens.copy_(sam_tokens)
+        onehot_masked(logits[:, :g, :], overwrite[:, :g], out_tokens, is_probs=False)
+        return
+    if a <= 1e-6:
+        out_tokens.copy_(neural_tokens)
+        return
+    V = int(logits.shape[2])
+    coins = torch.rand((bs, g), dtype=torch.float32, device=logits.device)
+    _stochastic_sam_mix_kernel[(bs, g)](
+        logits,
+        overwrite,
+        sam_tokens,
+        neural_tokens,
+        out_tokens,
+        temperatures.float().contiguous(),
+        greedy_mask.to(torch.int32).contiguous(),
+        coins,
+        logits.stride(0),
+        logits.stride(1),
+        overwrite.stride(0),
+        sam_tokens.stride(0),
+        neural_tokens.stride(0),
+        out_tokens.stride(0),
+        coins.stride(0),
+        V,
+        a,
+        BLOCK_V=4096,
+    )
 
 def _to_sanitized_i32(tokens, max_token_id: int) -> np.ndarray:
     arr64 = np.asarray(tokens, dtype=np.int64).ravel()
@@ -709,6 +841,7 @@ class GpuSuffixPool:
         confidence: Optional[torch.Tensor] = None,
         min_match: int = 4,
         min_conf: float = 0.35,
+        check_cur_conf: bool = True,
     ) -> None:
         """Launch zero-sync GPU propose_after over draft_tokens[bs, gamma]."""
         if bs <= 0 or gamma <= 0:
@@ -745,5 +878,6 @@ class GpuSuffixPool:
             HAS_SKIP=has_skip,
             HAS_OW=has_ow,
             HAS_CONF=has_conf,
+            HAS_CUR_CONF=bool(check_cur_conf),
             num_warps=1,
         )

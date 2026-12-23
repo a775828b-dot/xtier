@@ -111,6 +111,7 @@ def build_plan(engine, reqs, gamma: int, paused: bool = False):
     bs = len(reqs)
     plan = np.zeros((bs, 2 + W), dtype=np.int64)
     entries = []
+    engram_windows = []
     for i, req in enumerate(reqs):
         rid = req.rid
         origin = req.origin_input_ids
@@ -170,9 +171,20 @@ def build_plan(engine, reqs, gamma: int, paused: bool = False):
                         plan[i, 3:2 + W] = cont[:W - 1]
                         flag = 1
                         toks = plan[i, 2:].tolist()
+                        # Zero-GPU-sync Draft-Time Engram prefetch: warm L1/L14 row caches for CPU-known Recall tokens.
+                        if real > 0:
+                            ctx_tail = out[-8:] if n_out >= 8 else (origin[-(8 - n_out):] + out if n_out < 8 else out)
+                            lo0 = L - len(ctx_tail)
+                            engram_windows.append((tuple(ctx_tail) + tuple(int(t) for t in cont[:real]), lo0, L, L + real))
                     else:
                         engine.feedback(rid, 0, used=False)
         entries.append((rid, flag, L, toks, real))
+    if engram_windows:
+        try:
+            from xtier.packs.deepseek_v4 import prefetch_decode_tokens
+            prefetch_decode_tokens(engram_windows)
+        except Exception:
+            pass
     return plan, entries
 
 
@@ -608,34 +620,26 @@ def _participates_dspark(kw, out) -> bool:
     return dt is not None and dt.dim() == 2 and dt.shape[0] == int(bs)
 
 
-def _on_dspark_propose(worker, kw, out) -> None:
+def _stochastic_sam_alpha() -> float:
+    raw = os.environ.get("XTIER_RECALL_STOCHASTIC_ALPHA", "0.75").strip()
+    try:
+        return max(0.0, min(1.0, float(raw)))
+    except ValueError:
+        return 0.75
+
+
+def _on_dspark_propose(worker, kw, out):
     import torch
+    from xtier.packs.speculative import dspark_superblock as _sb
 
     batch = kw["batch"]
     bs = int(kw["bs"])
+    out, decoupled_dg = _sb.widen_proposal(worker, out, bs)
     dt = out.draft_block.draft_tokens
     gamma = int(dt.shape[1])
+    neural_gamma = decoupled_dg if decoupled_dg is not None else gamma
     width = 2 + gamma + _pad(gamma)
     group, world_size, rank0 = _tp_info()
-
-    arr = None
-    any_plan = False
-    if rank0:
-        arr, any_plan, width = _plan_on_rank0(batch, bs, gamma)
-    if world_size > 1:
-        _sync_recall_hot(group, rank0, bs)
-
-    si = kw.get("sampling_info")
-    is_greedy = _is_all_greedy(si, True)
-    mm = chain_min_match(greedy=is_greedy)
-    gpu_pool = _get_gpu_pool(dt.device, worker=worker) if (mm > 0 and chain_enabled()) else None
-    any_gpu_chain = False
-    if rank0 and gpu_pool is not None:
-        any_gpu_chain = gpu_pool.sync_batch(batch.reqs)
-
-    # TP=1 fast path: skip all GPU allocations & kernels when neither CPU plan nor GPU suffix is active.
-    if world_size == 1 and not any_plan and not any_gpu_chain:
-        return
 
     epi = None
     if worker is not None:
@@ -645,6 +649,60 @@ def _on_dspark_propose(worker, kw, out) -> None:
             epi = getattr(vex, "verify_epilogue", None) if vex is not None else None
     epilogue_buf = getattr(epi, "draft_tokens_buf", None)
     verify_ids = getattr(out, "verify_ids", None)
+
+    arr = None
+    any_plan = False
+    if rank0:
+        arr, any_plan, width = _plan_on_rank0(batch, bs, gamma)
+    if world_size > 1:
+        _sync_recall_hot(group, rank0, bs)
+
+    # Zero-sync CPU-known superblock tier hint:
+    # - bs==1: prose stays at 6-tok graph (0 overhead), SAM superblock hits open to 12-tok graph (up to 339 tok/s c=1!).
+    # - bs>=2: keep per-request cap at draft_gamma (tier <= bs*6 = 12/18/24) so batched c=4 decode NEVER bloats into 36/48 graphs!
+    if decoupled_dg is not None:
+        base_tier = decoupled_dg + 1
+        wide_tier = gamma + 1
+        if bs == 1:
+            cpu_super = bool(any_plan and arr is not None and int(arr[0, 0]) >= base_tier + 2)
+            gpu_super = bool(_sb.poll_prev_gpu_superblock_hit())
+            if cpu_super or gpu_super:
+                _sb.set_tier_hint(wide_tier, max_req_keep=gamma)
+            else:
+                _sb.set_tier_hint(base_tier, max_req_keep=decoupled_dg)
+        else:
+            _sb.clear_gpu_superblock_hit()
+            _sb.set_tier_hint(bs * base_tier, max_req_keep=decoupled_dg)
+    else:
+        _sb.set_tier_hint(None, None)
+
+    si = kw.get("sampling_info")
+    is_greedy = _is_all_greedy(si, True)
+    mm = chain_min_match(greedy=is_greedy)
+    gpu_pool = _get_gpu_pool(dt.device, worker=worker) if (mm > 0 and chain_enabled()) else None
+    any_gpu_chain = False
+    if rank0 and gpu_pool is not None:
+        any_gpu_chain = gpu_pool.sync_batch(batch.reqs)
+
+    # TP=1 fast path: skip Recall GPU merge kernels when neither CPU plan nor GPU suffix is active
+    # (when decoupled, still copy widened dt into epilogue.draft_tokens_buf!).
+    if world_size == 1 and not any_plan and not any_gpu_chain:
+        if decoupled_dg is not None and epilogue_buf is not None:
+            epilogue_buf[: bs * gamma].view(bs, gamma).copy_(dt)
+        return out
+
+    # Preserve neural draft tokens on [0..neural_gamma) before Recall/SAM overwrites them (needed for TVD=0 stochastic_sam).
+    alpha = _stochastic_sam_alpha()
+    _temps = getattr(out.draft_block, "temperatures", None)
+    _gmask = getattr(out.draft_block, "greedy_mask", None)
+    use_stochastic = (
+        not is_greedy
+        and getattr(out.draft_block, "corrected_logits", None) is not None
+        and _temps is not None
+        and _gmask is not None
+        and 0.0 < alpha < 0.999
+    )
+    neural_dt = dt[:, :neural_gamma].clone() if use_stochastic else None
 
     ok_pos = torch.zeros((bs, gamma), dtype=torch.bool, device=dt.device)
     if any_plan or world_size > 1:
@@ -680,28 +738,58 @@ def _on_dspark_propose(worker, kw, out) -> None:
                 confidence=out.confidence,
                 min_match=mm,
                 min_conf=chain_conf_min(),
+                check_cur_conf=is_greedy,
             )
         if world_size > 1:
             group.broadcast(dt, src=0)
             group.broadcast(overwrite, src=0)
             if out.confidence is not None:
                 group.broadcast(out.confidence, src=0)
-        if epilogue_buf is not None:
-            epilogue_buf[: bs * gamma].view(bs, gamma).copy_(dt)
-        if verify_ids is not None and verify_ids.dim() == 2 and verify_ids.shape[1] >= 1 + gamma:
-            verify_ids[:bs, 1 : 1 + gamma].copy_(dt.to(verify_ids.dtype))
+
+    if decoupled_dg is not None and bs == 1 and rank0:
+        _sb.record_gpu_superblock_hit_async(overwrite[0], min_col=decoupled_dg + 2)
 
     if not is_greedy:
-        from .gpu_suffix import onehot_masked
+        cl = getattr(out.draft_block, "corrected_logits", None)
+        if cl is not None:
+            from .gpu_suffix import onehot_masked, stochastic_sam_mix
 
-        onehot_masked(getattr(out.draft_block, "corrected_logits", None), overwrite, dt, is_probs=False)
+            if use_stochastic and neural_dt is not None:
+                # Exact TVD=0 causal mixture on neural-backed prefix [0..neural_gamma)
+                sam_prefix = dt[:, :neural_gamma].clone()
+                stochastic_sam_mix(
+                    cl[:, :neural_gamma, :],
+                    overwrite[:, :neural_gamma],
+                    sam_prefix,
+                    neural_dt,
+                    dt[:, :neural_gamma],
+                    _temps,
+                    _gmask,
+                    alpha=alpha,
+                )
+                # Point-mass one-hot on superblock extension slots [neural_gamma..gamma) (no neural q exists)
+                if gamma > neural_gamma:
+                    onehot_masked(
+                        cl[:, neural_gamma:, :],
+                        overwrite[:, neural_gamma:],
+                        dt[:, neural_gamma:],
+                        is_probs=False,
+                    )
+            else:
+                onehot_masked(cl, overwrite, dt, is_probs=False)
+
+    if epilogue_buf is not None:
+        epilogue_buf[: bs * gamma].view(bs, gamma).copy_(dt)
+    if verify_ids is not None and verify_ids.dim() == 2 and verify_ids.shape[1] >= 1 + gamma:
+        verify_ids[:bs, 1 : 1 + gamma].copy_(dt.to(verify_ids.dtype))
+    return out
 
 
 def _make_dspark_propose(worker, inner):
     def propose(*args, **kw):
         out = inner(*args, **kw)
         if enabled() and _participates_dspark(kw, out):
-            _on_dspark_propose(worker, kw, out)
+            out = _on_dspark_propose(worker, kw, out)
         return out
 
     propose.__recall_wrapped__ = True
@@ -724,7 +812,7 @@ def _after_dspark_worker_init(result, self, *args, **kwargs):
                 def propose(self_, *a2, **kw2):
                     out = inner(self_, *a2, **kw2)
                     if enabled() and _participates_dspark(kw2, out):
-                        _on_dspark_propose(_state["worker"], kw2, out)
+                        out = _on_dspark_propose(_state["worker"], kw2, out)
                     return out
 
                 propose.__recall_wrapped__ = True
@@ -1037,11 +1125,15 @@ def _around_compute_confidence(original, self, *args, **kwargs):
 def _after_dspark_model_init(result, self, *args, **kwargs):
     try:
         from sglang.srt.runtime_context import get_spec
+        from xtier.packs.speculative import dspark_superblock as _sb
+
         ndt = getattr(get_spec(), "speculative_num_draft_tokens", None)
         if ndt is not None and int(ndt) >= 2:
-            g = int(ndt) - 1
+            vg = int(ndt) - 1
+            dg = _sb.resolve_draft_gamma(getattr(self, "config", None), vg)
+            g = dg if dg is not None else vg
             if g != getattr(self, "gamma", g):
-                logger.info("xtier dspark: draft model init gamma %s -> %d", getattr(self, "gamma", None), g)
+                logger.info("xtier dspark: draft model init gamma %s -> %d (verify_gamma=%d)", getattr(self, "gamma", None), g, vg)
                 self.gamma = g
                 self.block_size = g
                 ch = getattr(self, "confidence_head", None)

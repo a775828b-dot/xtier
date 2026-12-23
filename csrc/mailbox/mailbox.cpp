@@ -163,6 +163,7 @@ constexpr uint32_t POOL_RING=4096;
 struct PoolLayer {
     Bridge *bridge=nullptr;
     int layer=0,S=0,E=0,H=0,I=0,group=16,wdiv=2;
+    bool s2b=false;
     bool elastic=false;               // XTIER_CACHE_ELASTIC: S slots of address space, the first `active` mapped
     int base=0;                       // slots mapped for good (the planner's / XTIER_CACHE_SLOTS count)
     std::atomic<int> active{0};       // slots the policy may fill: base + the elastic cache's extra ones
@@ -259,6 +260,32 @@ public:
         }
     };
     StageRing stage;
+    struct ScaleStageRing {
+        static constexpr int SLABS=8;
+        std::mutex mu;
+        void *raw=nullptr;
+        size_t slab_bytes=0;
+        cudaEvent_t ev[SLABS]{};
+        bool used[SLABS]{};
+        int cursor=0;
+        bool ensure(size_t need) {
+            if(!need)return false;
+            if(raw&&need<=slab_bytes)return true;
+            if(raw)return false;   // initialized once for max scale size
+            size_t page=size_t(sysconf(_SC_PAGESIZE));
+            slab_bytes=(need+page-1)/page*page;
+            if(cudaHostAlloc(&raw,slab_bytes*SLABS,cudaHostAllocPortable)!=cudaSuccess){raw=nullptr;slab_bytes=0;return false;}
+            for(int i=0;i<SLABS;i++) {
+                if(cudaEventCreateWithFlags(&ev[i],cudaEventDisableTiming)!=cudaSuccess) {
+                    for(int j=0;j<i;j++)cudaEventDestroy(ev[j]);
+                    cudaFreeHost(raw);raw=nullptr;slab_bytes=0;return false;
+                }
+                used[i]=false;
+            }
+            return true;
+        }
+    };
+    ScaleStageRing scale_stage;
     int copy_device=0;
     std::mutex mu;
     std::condition_variable cv;
@@ -363,12 +390,55 @@ public:
         // (arena, first row, rows per node, total rows, bytes per row) of each shard tensor, as prefill._shard_layout
         const size_t lay[6][5]={{0,0,IN,2*I,H/L.wdiv},{0,I,IN,2*I,H/L.wdiv},{2,0,IN,2*I,H/L.group},{2,I,IN,2*I,H/L.group},
                                 {1,0,HN,H,I/L.wdiv},{3,0,HN,H,I/L.group}};
-        for(int node=0;node<L.nodes;node++)for(int j=0;j<6;j++) {
+        if(!L.s2b) {
+            for(int node=0;node<L.nodes;node++)for(int j=0;j<6;j++) {
+                const size_t *q=lay[j];
+                char *dst=arena[q[0]]+size_t(slot)*q[3]*q[4]+(q[1]+node*q[2])*q[4];
+                const char *src=L.shard[node][j]+size_t(ram)*q[2]*q[4];
+                check(cudaMemcpyAsync(dst,src,q[2]*q[4],cudaMemcpyHostToDevice,stream));
+            }
+            return;
+        }
+        // s2b compressed scales: zero-copy DMA for weight pieces (0,1,4), decode scale pieces (2,3,5) into small pinned slab.
+        for(int node=0;node<L.nodes;node++)for(int j:{0,1,4}) {
             const size_t *q=lay[j];
             char *dst=arena[q[0]]+size_t(slot)*q[3]*q[4]+(q[1]+node*q[2])*q[4];
             const char *src=L.shard[node][j]+size_t(ram)*q[2]*q[4];
             check(cudaMemcpyAsync(dst,src,q[2]*q[4],cudaMemcpyHostToDevice,stream));
         }
+        const size_t s13_sz=2*I*(H/L.group),s2_sz=H*(I/L.group);
+        const size_t s13_p=StageRing::up256(s13_sz),need=s13_p+StageRing::up256(s2_sz);
+        int cur_dev=0;check(cudaGetDevice(&cur_dev));
+        auto decode_into=[&](uint8_t *b13,uint8_t *b2) {
+            for(int node=0;node<L.nodes;node++) {
+                const size_t ng=IN*(H/L.group),nd=HN*(I/L.group);
+                if(xtier_decode_scales(L.bridge->plan,ram,node,2,b13+size_t(node)*ng,ng)<0||
+                   xtier_decode_scales(L.bridge->plan,ram,node,3,b13+(I+size_t(node)*IN)*(H/L.group),ng)<0||
+                   xtier_decode_scales(L.bridge->plan,ram,node,5,b2+size_t(node)*nd,nd)<0)
+                    throw std::runtime_error(xtier_last_error());
+            }
+        };
+        if(cur_dev==copy_device) {
+            std::lock_guard<std::mutex> lk(scale_stage.mu);
+            if(scale_stage.ensure(need)) {
+                const int idx=scale_stage.cursor;
+                scale_stage.cursor=(idx+1)%ScaleStageRing::SLABS;
+                if(scale_stage.used[idx])check(cudaEventSynchronize(scale_stage.ev[idx]));
+                auto *b13=static_cast<uint8_t*>(scale_stage.raw)+size_t(idx)*scale_stage.slab_bytes;
+                auto *b2=b13+s13_p;
+                decode_into(b13,b2);
+                check(cudaMemcpyAsync(arena[2]+size_t(slot)*s13_sz,b13,s13_sz,cudaMemcpyHostToDevice,stream));
+                check(cudaMemcpyAsync(arena[3]+size_t(slot)*s2_sz,b2,s2_sz,cudaMemcpyHostToDevice,stream));
+                check(cudaEventRecord(scale_stage.ev[idx],stream));
+                scale_stage.used[idx]=true;
+                return;
+            }
+        }
+        std::vector<uint8_t> tmp(need);
+        decode_into(tmp.data(),tmp.data()+s13_p);
+        check(cudaMemcpyAsync(arena[2]+size_t(slot)*s13_sz,tmp.data(),s13_sz,cudaMemcpyHostToDevice,stream));
+        check(cudaMemcpyAsync(arena[3]+size_t(slot)*s2_sz,tmp.data()+s13_p,s2_sz,cudaMemcpyHostToDevice,stream));
+        check(cudaStreamSynchronize(stream));
     }
     // Coalesce 6*nodes NUMA shard copies into 4 bulk contiguous DMAs from a GPU-local pinned staging slab.
     bool should_coalesce(size_t bytes) const {
@@ -397,8 +467,13 @@ public:
         for(int node=0;node<L.nodes;node++)for(int j=0;j<6;j++) {
             const size_t *q=lay[j];
             char *dst=dst4[q[0]]+(q[1]+node*q[2])*q[3];
-            const char *src=L.shard[node][j]+size_t(ram)*q[2]*q[3];
-            std::memcpy(dst,src,q[2]*q[3]);
+            if(L.s2b&&(j==2||j==3||j==5)) {
+                if(xtier_decode_scales(L.bridge->plan,ram,node,j,reinterpret_cast<uint8_t*>(dst),q[2]*q[3])<0)
+                    throw std::runtime_error(xtier_last_error());
+            } else {
+                const char *src=L.shard[node][j]+size_t(ram)*q[2]*q[3];
+                std::memcpy(dst,src,q[2]*q[3]);
+            }
         }
         for(int a=0;a<4;a++)
             check(cudaMemcpyAsync(arena[a]+size_t(slot)*sz[a],dst4[a],sz[a],cudaMemcpyHostToDevice,stream));
@@ -1307,11 +1382,10 @@ int xtier_mailbox_pool_attach(void *bridge,int layer,int slots,int active,int ex
             const int wdiv=L->H/weight_width;
             if((wdiv!=1&&wdiv!=2)||(node&&wdiv!=L->wdiv))throw std::runtime_error("Invalid weight width");
             L->wdiv=wdiv;
-            const size_t scale_width=bytes[2]/(size_t(ram_slots)*(L->I/L->nodes));
-            if(!scale_width || size_t(L->H)%scale_width)throw std::runtime_error("Invalid scale shard width");
-            const int group=L->H/scale_width;
+            const int group=xtier_scale_group(b->plan);
             if((group!=16&&group!=32)||(node&&group!=L->group))throw std::runtime_error("Invalid scale group");
             L->group=group;
+            L->s2b=xtier_scales_compressed(b->plan)>0;
             for(int j=0;j<6;j++)L->shard[node][j]=static_cast<const char*>(ptr[j]);
         }
         L->resident.assign(resident,resident+slots);L->slot_of.assign(experts,-1);L->busy.assign(slots,0);
