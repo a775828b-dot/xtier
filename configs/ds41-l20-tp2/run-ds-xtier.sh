@@ -127,6 +127,23 @@ fi
 # max-running-requests 8 is this box's hard ceiling: above 8 the CUDA graph cannot replay (only bs 1..8
 # are captured), compact verify degrades to static, the JIT indexer planner is skipped and
 # deep_gemm.get_paged_mqa_logits_metadata returns None on SM89 -> assert.
+# ---- Context / shared KV pool & 1M RoPE extension ----
+# At 1M context, SGLang reserves 2 sequence tokens internally and DSpark evaluates speculative
+# positions beyond the accepted tail, so extend physical RoPE tables to CONTEXT + 512.
+# Mirrors configs/ds41-pro6000-tp2/run-ds-xtier.sh and configs/ds41-pro5000-nps4/run-ds-xtier.sh.
+CONTEXT=${CONTEXT:-262144}
+KV_POOL=${KV_POOL:-1572864}
+if (( KV_POOL < CONTEXT )); then KV_POOL=$CONTEXT; fi
+CTX_ARGS=()
+if (( CONTEXT >= 1048576 )); then
+  SEQ_LEN=$((CONTEXT + 2))
+  export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
+  CTX_ARGS=(--json-model-override-args "{\"max_position_embeddings\":$((CONTEXT + 512))}")
+else
+  SEQ_LEN=$CONTEXT
+  export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=0
+fi
+
 ARGS=(
   --model-path "$M"
   --served-model-name DeepSeek-V4.1-Flash
@@ -138,7 +155,8 @@ ARGS=(
   --max-running-requests ${MAX_REQ:-8}
   --chunked-prefill-size ${CHUNK:-32768} --max-prefill-tokens ${PREFILL_TOKENS:-32768}
   --prefill-max-requests ${PREFILL_REQ:-8} --cuda-graph-max-bs-decode ${GRAPH_BS:-8}
-  --context-length ${CONTEXT:-262144} --max-total-tokens ${KV_POOL:-1572864}
+  --context-length "$SEQ_LEN" --max-total-tokens "$KV_POOL"
+  "${CTX_ARGS[@]}"
   --mem-fraction-static ${MEM:-0.88}
   --disable-shared-experts-fusion
   --disable-custom-all-reduce
