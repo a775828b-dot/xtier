@@ -36,7 +36,8 @@ FP8_KV_DIM = 656
 TRITON_DECODE_MAX_ROWS = 16
 GATHER_DECODE_MAX_ROWS = 64
 
-CALC_KV_DIM = 'sglang.srt.mem_cache.kv_cache_configurator.calculate_mla_kv_cache_dim'
+CALC_KV_DIM = 'sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers.calculate_mla_kv_cache_dim'
+CALC_KV_DIM_PKG = 'sglang.srt.mem_cache.kv_cache_configurator.calculate_mla_kv_cache_dim'
 WRITE_MLA_KV = 'sglang.srt.mem_cache.memory_pool.MLATokenToKVPool._write_mla_kv_buffer'
 
 
@@ -524,4 +525,5 @@ def _write_mla_kv_buffer(original, self, dst_buffer, loc, cache_k_nope, cache_k_
 def install(registry, hook_type):
     if kv_fp4_enabled():
         registry.register(CALC_KV_DIM, _calc_kv_dim, hook_type.AROUND)
+        registry.register(CALC_KV_DIM_PKG, _calc_kv_dim, hook_type.AROUND)
         registry.register(WRITE_MLA_KV, _write_mla_kv_buffer, hook_type.AROUND)

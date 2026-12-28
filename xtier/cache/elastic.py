@@ -471,7 +471,7 @@ class Governor:
         if not pool.started():
             return
         try:
-            from sglang.kernels.ops.attention.flash_attn.cute.interface import clear_shear_bias_workspace
+            from sglang.kernels.ops.attention.flash_attn.cute_legacy.interface import clear_shear_bias_workspace
             clear_shear_bias_workspace()   # release grow-only FA4 rel_bias prefill scratch (6-8 GiB on Inkling-2)
         except Exception:
             pass

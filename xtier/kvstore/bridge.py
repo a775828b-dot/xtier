@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 _ASSEMBLER = 'sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler'
 _SPEC_BASE = 'sglang.srt.speculative.base_spec_worker'
-_KV_BUILDER = 'sglang.srt.mem_cache.kv_cache_builder'
+_KV_BUILDER = 'sglang.srt.mem_cache.tree_cache_builder'
 _HOST_MEM = 'sglang.srt.mem_cache.host_memory'
 _FULL_COMPONENT = 'sglang.srt.mem_cache.unified_cache.components.full'
 _TREE_CORE_REGISTRY = 'sglang.srt.mem_cache.unified_cache.tree_core_registry'
@@ -636,7 +636,7 @@ def install(registry, hook_type) -> list[str]:
         return []
 
     def around_draft_plan(original_fn, self, *args, **kwargs):
-        from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode, HiCacheDraftPlan
+        from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftMode, HiCacheDraftPlan
 
         plan = original_fn(self, *args, **kwargs)
         if plan.mode != HiCacheDraftMode.PACKED or not plan.device_pools:

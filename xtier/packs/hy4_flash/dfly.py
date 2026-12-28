@@ -10,7 +10,6 @@ Hooks upstream SGLang's builtin ``HYV4FlashDFly`` and ``DFlyWorkerV2`` (merged i
   compression of ``hidden_correction.gate_up_proj``.
 - Pre-sized NVFP4 MLA KV gather buffers (``kv_fp4.ensure_gather_buffers``) for CUDA-graph safety.
 - Universal Recall CUDA-graph integration (``bind_dfly_buffers``, ``prepare_dfly_step``, ``merge_dfly_graph``).
-- HiCache override (``_reject_hyv4_hook``) when ``XTIER_KV_OFFLOAD=1``.
 """
 
 from __future__ import annotations
@@ -29,7 +28,6 @@ from xtier.arch import e4m3_f32
 logger = logging.getLogger(__name__)
 
 # Hook targets (all native SGLang >= 4f705e351b symbols)
-REJECT_HYV4 = 'sglang.srt.arg_groups.model_overrides.deepseek_v2._reject_unsupported_hyv4_flash'
 DFLY_CLS = 'sglang.srt.models.hunyuan_v4_flash_dfly.HYV4FlashDFly'
 DFLY_WORKER = 'sglang.srt.speculative.dfly_worker_v2.DFlyWorkerV2'
 HY4_FWD = 'sglang.srt.models.hunyuan_v4_flash.HYV4FlashForConditionalGeneration.forward'
@@ -263,24 +261,6 @@ def _sampling_accept_capped(
 # ---------------------------------------------------------------------------
 
 
-class _AllowHiCacheCfg:
-    def __init__(self, cfg):
-        self._cfg = cfg
-
-    @property
-    def enable_hierarchical_cache(self):
-        return False
-
-    def __getattr__(self, name):
-        return getattr(self._cfg, name)
-
-
-def _reject_hyv4_hook(original, cfg):
-    if bool(getattr(cfg, 'enable_hierarchical_cache', False)) and os.environ.get('XTIER_KV_OFFLOAD') == '1':
-        return original(_AllowHiCacheCfg(cfg))
-    return original(cfg)
-
-
 def _dfly_init(original, self, config, dfly_config, quant_config=None):
     # ModelOpt NVFP4 checkpoints keep DFly layers in BF16 (exclude_modules lists unfused names,
     # not fused_qkv_a_proj_with_mqa / mlp.gate_up_proj), so construct DFly unquantized there.
@@ -439,12 +419,6 @@ def _hy4_forward(original, self, input_ids, positions, forward_batch, input_embe
 
 
 def _worker_alloc_memory_pool(original, self, *args, **kwargs):
-    # Upstream SGLang 4f705e351b passes sampling_params_pool= from scheduler.init_memory_pools,
-    # which DFlyWorkerV2.alloc_memory_pool omitted (DFly has no separate draft_worker).
-    import inspect
-
-    if 'sampling_params_pool' in kwargs and 'sampling_params_pool' not in inspect.signature(original).parameters:
-        kwargs = {k: v for k, v in kwargs.items() if k != 'sampling_params_pool'}
     result = original(self, *args, **kwargs)
     dfly = self.dfly
     if dfly._truncate_threshold > 0:
@@ -511,8 +485,8 @@ def _worker_accept(original, self, *, candidates, next_token_logits, sampling_in
             max_top_k=draft_input.max_top_k,
             uniform_top_k_value=draft_input.uniform_top_k_value,
         )
-        self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, num_correct_drafts)
-        self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, bonus)
+        num_correct_drafts = self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, num_correct_drafts)
+        bonus = self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, bonus)
         return num_correct_drafts, bonus, None
 
     num_correct_drafts, bonus, target_predict = original(
@@ -528,12 +502,7 @@ def _worker_accept(original, self, *, candidates, next_token_logits, sampling_in
     return num_correct_drafts, bonus, target_predict
 
 
-def install_serving(registry, hook_type):
-    registry.register(REJECT_HYV4, _reject_hyv4_hook, hook_type.AROUND)
-
-
 def install(registry, hook_type):
-    registry.register(REJECT_HYV4, _reject_hyv4_hook, hook_type.AROUND)
     registry.register(f'{DFLY_CLS}.__init__', _dfly_init, hook_type.AROUND)
     registry.register(f'{DFLY_CLS}.load_weights', _dfly_load_weights, hook_type.AROUND)
     registry.register(f'{DFLY_CLS}.propose', _dfly_propose, hook_type.AROUND)

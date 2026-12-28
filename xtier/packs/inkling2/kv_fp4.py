@@ -39,7 +39,7 @@ BF16_KV_BYTES_PER_HEAD = 256  # head_dim=128 * 2 bytes
 MAX_SPLITS = 64
 
 HYBRID_SWA_CONFIG_INIT = (
-    'sglang.srt.model_executor.pool_configurator.HybridSWAPoolConfigurator.__init__'
+    'sglang.srt.mem_cache.kv_cache_configurator.pool_sizing.HybridSWAPoolConfigurator.__init__'
 )
 BUILD_HYBRID_SWA_POOL = (
     'sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._build_hybrid_swa_kv_pool'
@@ -530,7 +530,7 @@ def unpack_active_pages_to_bf16(
         _UNPACK_V_CACHE[0] = None
         if w_left < 0:
             try:
-                from sglang.kernels.ops.attention.flash_attn.cute.interface import clear_shear_bias_workspace
+                from sglang.kernels.ops.attention.flash_attn.cute_legacy.interface import clear_shear_bias_workspace
                 clear_shear_bias_workspace()
             except Exception:
                 pass

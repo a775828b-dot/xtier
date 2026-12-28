@@ -397,7 +397,7 @@ class Inkling2LayerBackend:
         elif 0 < config.gpu_prefill_min() <= m or (self.pool is not None and self.pool.full):
             if m >= 16384 and (self.scale_format == 'mxfp8' or self.layer_id == max(b.layer_id for b in XTierMoEMethod.layers)):
                 try:
-                    from sglang.kernels.ops.attention.flash_attn.cute.interface import clear_shear_bias_workspace
+                    from sglang.kernels.ops.attention.flash_attn.cute_legacy.interface import clear_shear_bias_workspace
                     clear_shear_bias_workspace()
                 except Exception:
                     pass

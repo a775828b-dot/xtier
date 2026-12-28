@@ -33,11 +33,12 @@ def _kernel(heads, head_dim, block_q, dtype, keys_per_cta):
         def build():
             rows = T.dynamic('rows')
             keys = T.dynamic('keys')
+            width = T.dynamic('width')
 
             @T.prim_func
             def kernel(Q: T.Tensor([rows * heads, head_dim], dtype),  # type: ignore
                        K: T.Tensor([keys, head_dim], dtype),  # type: ignore
-                       Logits: T.Tensor([rows, keys], T.float32),  # type: ignore
+                       Logits: T.Tensor([rows, width], T.float32),  # type: ignore
                        Starts: T.Tensor([rows], T.int32),  # type: ignore
                        Ends: T.Tensor([rows], T.int32)):  # type: ignore
                 with T.Kernel(T.ceildiv(rows, block_q), T.ceildiv(keys, keys_per_cta), threads=threads) as (bx, by):
@@ -82,10 +83,11 @@ def qsa_mqa_prefill(original, q, k, row_starts, row_ends, score_scale=None):
         return original(q, k, row_starts, row_ends, score_scale)
     mqa._validate_q(q)
     mqa._validate_k(k)
+    width = mqa.qsa_logits_width(keys)
     heads, head_dim = q.shape[1:]
     block_q = max(1, 128 // heads)
     padding = (-rows) % block_q
-    logits = torch.empty((rows + padding, keys), dtype=torch.float32, device=q.device)
+    logits = torch.empty((rows + padding, width), dtype=torch.float32, device=q.device)
     scoring_dtype = mqa._scoring_dtype(q, k)
     q_padded = q.to(scoring_dtype).contiguous()
     starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
@@ -99,4 +101,4 @@ def qsa_mqa_prefill(original, q, k, row_starts, row_ends, score_scale=None):
     logits = logits[:rows]
     logits.div_(score_scale or math.sqrt(head_dim))
     mqa._tilelang_qsa_mqa_mask_kernel()(logits, starts[:rows], ends[:rows])
-    return logits
+    return logits[:, :keys]

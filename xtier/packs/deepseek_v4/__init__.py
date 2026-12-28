@@ -175,6 +175,7 @@ def _init(original, self, num_embeddings, dim, layer_id, column_bounds, *args, m
     if weight_dtype != torch.float8_e4m3fn:
         raise ValueError(f'xtier: Engram rows on NVMe hold FP8 rows, not {weight_dtype}')
     torch.nn.Module.__init__(self)
+    self.layer_id = layer_id
     self.dim = dim
     self.mxfp4, self.row_bytes = False, dim   # the FP8 table: a byte a value
     self.tp_size = get_parallel().tp_size

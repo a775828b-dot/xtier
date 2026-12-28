@@ -129,7 +129,7 @@ import triton
 import triton.language as tl
 
 REL_LOGITS_PROJ = 'sglang.srt.models.inkling_common.attn.RelLogitsProj'
-FA4_FWD = 'sglang.kernels.ops.attention.flash_attn.cute.interface._flash_attn_fwd'
+FA4_FWD = 'sglang.kernels.ops.attention.flash_attn.cute_legacy.interface._flash_attn_fwd'
 
 
 @triton.jit
@@ -314,7 +314,7 @@ def _fa4_fwd_fused_shear(original, *args, **kwargs):
         kwargs['rel_bias'] = _materialize_rel(r_eff, proj_c, post_tau)
         return original(*args, **kwargs)
 
-    from sglang.kernels.ops.attention.flash_attn.cute.interface import _round_up_to_tile, _shear_bias_empty
+    from sglang.kernels.ops.attention.flash_attn.cute_legacy.interface import _round_up_to_tile, _shear_bias_empty
     total_q, h, d_rel = r_eff.shape
     rel_extent = proj_c.shape[1]
     rel_padded = rel_extent + 256

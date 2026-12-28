@@ -273,11 +273,10 @@ def _run_post_process_pass(original, server_args, fn):
 
 
 def install_serving(registry, hook_type):
-    from xtier.packs.hy4_flash import dfly, swa
+    from xtier.packs.hy4_flash import swa
 
     registry.register(RUN_POST_PROCESS, _run_post_process_pass, hook_type.AROUND)
     swa.install_serving(registry, hook_type)
-    dfly.install_serving(registry, hook_type)
     return True
 
 

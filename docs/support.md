@@ -72,16 +72,16 @@ MiniMax-M3.1-Flash 只在 RTX PRO 5000 上跑过整模型，用 SGLang 的 M3.1 
 | 未命中专家 GPU 代算 | 三个模型能跑；本机反而变慢，弱 CPU 只模拟过（8 线程 +6–7%） | 关 |
 | 投机解码 | DeepSeek DSpark、GLM EAGLE、Qwen MTP，都是整模型 | 启动台按模型 |
 
-## v0.2.5 的测试环境
+## v0.2.6 的测试环境
 
-SGLang 维持官方 main `a0867fb934`（零 SGLang 源码补丁；Python 依赖版本零变更：`torch 2.15.0`、`triton 3.9.0`、`flashinfer-python 0.7.7`、`sglang-kernel 0.4.12`、`sgl-deep-gemm 0.3.0`、`sgl-flash-mla 1.0.5`、`sgl-deepseek-recipe 0.2.3`），完成 **DeepSeek V4.1 Flash 1214（单会话 1M + 64K/46 槽 + 100G NVMe KV）** 全量 Tier 3、SM86 整模型模拟与 `hy4flash` / `qwen38` / `glm53` 全部三模型 Tier 2 回归，详见[发版报告](reports/2026-12-23-v0.2.5-ds41-lossless-speedup.md)。
+零 SGLang 源码补丁跟进官方 main `34cf0c427a`（`a0867fb934` 之后 737 个提交；仅同步升级 `flashinfer-python==0.7.8`，`torch 2.15.0`、`triton 3.9.0`、`sglang-kernel 0.4.12`、`sgl-deep-gemm 0.3.0`、`sgl-flash-mla 1.0.5`、`sgl-deepseek-recipe 0.2.3` 零变更），完成 **DeepSeek V4.1 Flash 1214（单会话 1M + 64K/46 槽 + 100G NVMe KV）** 全量 Tier 3（含 10 分钟真实代理门禁 `real_agent_gate.py`、`2^31/2^32` 回绕与 SM86 整模型模拟）、**GLM-5.3 Flash** 核心 Tier 3 回归与 `hy4flash` / `qwen38` / `glm53` 全三模型 Tier 2 回归，详见[发版报告](reports/2026-12-28-v0.2.6-sglang-34cf0c4.md)。
 
 | 项目 | 版本 |
 |---|---|
-| SGLang | main `a0867fb934`（2026-12-20） |
+| SGLang | main `34cf0c427a`（2026-12-28） |
 | Python | 3.12.3 |
 | PyTorch | 2.15.0（CUDA 13.0） |
-| FlashInfer | 0.7.7 |
+| FlashInfer | 0.7.8 |
 | Triton | 3.9.0 |
 | transformers | 5.19.0 |
 | 其他 Python 包 | [constraints.txt](../constraints.txt) |

@@ -198,6 +198,8 @@ def check_dfly():
         layer_types[lid] = SPARSE_ATTENTION
     cfg = SimpleNamespace(
         num_hidden_layers=42,
+        hidden_size=3072,
+        intermediate_size=12288,
         vocab_size=120832,
         index_topk=2048,
         layer_types=layer_types,
@@ -291,6 +293,89 @@ def check_dfly():
     print('  dfly (config + draft_topk + fp8_lmhead_argmax + conf_truncate + registration): ok')
 
 
+def check_swa_indexpool_ring():
+    from types import SimpleNamespace
+    from sglang.srt.configs.hy_v4_flash import INDEXPOOL_RING_SIZE, SLIDING_ATTENTION, SPARSE_ATTENTION
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MLATokenToKVPool
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+    from xtier.packs.hy4_flash import swa
+
+    layer_types = [SLIDING_ATTENTION] * 42
+    sparse_layers = (25, 29)
+    for lid in sparse_layers:
+        layer_types[lid] = SPARSE_ATTENTION
+    text_cfg = SimpleNamespace(
+        use_compressed_indexer=True,
+        layer_types=layer_types,
+        mrope_section=(16, 24, 24),
+    )
+    fake_kvc = SimpleNamespace(
+        use_mla_backend=True,
+        is_hybrid_swa=True,
+        is_draft_worker=False,
+        model_config=SimpleNamespace(hf_text_config=text_cfg, is_multimodal=True),
+        layer_info=SimpleNamespace(start_layer=0, end_layer=42),
+    )
+    fake_req_pool = SimpleNamespace(req_to_token=torch.empty((8, 16), dtype=torch.int32))
+    orig_swa_init = SWAKVPool.__init__
+
+    def _build_stub(_self, *, is_dsa_model, req_to_token_pool):
+        pool = SWAKVPool.__new__(SWAKVPool)
+        swa._swa_pool_init(
+            orig_swa_init,
+            pool,
+            size=64,
+            size_swa=64,
+            page_size=64,
+            dtype=torch.float8_e4m3fn,
+            head_num=0,
+            head_dim=0,
+            swa_attention_layer_ids=[0, 1],
+            full_attention_layer_ids=list(sparse_layers),
+            device='cuda',
+            full_kv_pool_class=DSATokenToKVPool,
+            swa_kv_pool_class=MLATokenToKVPool,
+            full_kv_pool_kwargs={
+                'page_size': 64,
+                'device': 'cuda',
+                'enable_memory_saver': False,
+                'kv_lora_rank': 512,
+                'qk_rope_head_dim': 64,
+                'index_head_dim': 128,
+                'kv_cache_dim': 656,
+            },
+            swa_kv_pool_kwargs={
+                'page_size': 64,
+                'device': 'cuda',
+                'enable_memory_saver': False,
+                'kv_lora_rank': 512,
+                'qk_rope_head_dim': 64,
+            },
+        )
+        return pool
+
+    from sglang.srt.runtime_context import get_parallel
+    with get_parallel().override(attn_dcp_size=1):
+        pool = swa._build_token_to_kv_pool(
+            _build_stub, fake_kvc, is_dsa_model=True, req_to_token_pool=fake_req_pool
+        )
+    if getattr(pool.full_kv_pool, '_indexpool_ring', None) is None:
+        _fail('SWAKVPool.full_kv_pool._indexpool_ring was not constructed')
+    for lid in sparse_layers:
+        buf = pool.get_indexpool_raw_key_buffer(lid)
+        if buf is None or tuple(buf.shape) != (10, INDEXPOOL_RING_SIZE, 128):
+            _fail(f'unexpected SWAKVPool raw_key_buffer for layer {lid}: {None if buf is None else tuple(buf.shape)}')
+    if pool.get_indexpool_raw_key_buffer(0) is not None:
+        _fail('sliding layer unexpectedly has an indexpool raw_key buffer')
+    mrope = pool.get_indexpool_mrope_buffer()
+    if mrope is None or tuple(mrope.shape) != (10, INDEXPOOL_RING_SIZE, 3):
+        _fail(f'unexpected SWAKVPool mrope buffer: {None if mrope is None else tuple(mrope.shape)}')
+    ptrs, nbytes, row_bytes = pool.get_request_row_buf_infos()
+    if len(ptrs) != 3 or any(p == 0 for p in ptrs) or len(nbytes) != 3 or len(row_bytes) != 3:
+        _fail(f'unexpected SWAKVPool request_row_buf_infos: ptrs={ptrs} nbytes={nbytes} row_bytes={row_bytes}')
+    print('  swa_indexpool_ring (inject + raw_key + mrope + request_row_buf_infos): ok')
+
+
 if __name__ == '__main__':
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 0):
         print('SKIP: SM80+ CUDA GPU required')
@@ -299,4 +384,5 @@ if __name__ == '__main__':
     check_indexpool_fp8()
     check_pool_between()
     check_dfly()
+    check_swa_indexpool_ring()
     print('HY4-FLASH-CHECK PASS')
