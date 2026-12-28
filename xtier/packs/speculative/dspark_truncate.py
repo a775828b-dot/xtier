@@ -156,8 +156,24 @@ def _schedule_layout(original, self, *args, **kwargs):
         return layout
     stride = _state['stride']
     bs, gamma = confidence.shape
-    if bs > MAX_BS or gamma + 1 != stride or bs * stride > _state['flags'].numel():
+    if bs > MAX_BS or bs * stride > _state['flags'].numel():
         return layout
+    # Decoupled superblock (draft_gamma < verify_gamma) without a widen source
+    # (Recall): the draft proposal is narrower than the verify stride, so the
+    # stride-wide tier cannot be filled.  Re-tile onto the base tier instead.
+    decoupled = False
+    if gamma + 1 != stride:
+        from xtier.packs.speculative import dspark_superblock as _sb_probe
+
+        dg, vg = _sb_probe.get_decoupled_gammas()
+        decoupled = (
+            dg is not None
+            and vg is not None
+            and int(dg) == int(gamma)
+            and int(vg) + 1 == int(stride)
+        )
+        if not decoupled:
+            return layout
 
     def _resolve_compact_tier(target_tokens: int) -> Optional[int]:
         if hasattr(self, '_compact_graph_tier'):
@@ -186,6 +202,12 @@ def _schedule_layout(original, self, *args, **kwargs):
 
         tier_hint = _sb.get_tier_hint()
         max_req_keep = _sb.get_max_req_keep()
+        if tier_hint is None and decoupled:
+            # No widen source (Recall disabled): fall back to the base tier
+            # (anchor + draft_gamma tokens) so the verify width matches the
+            # proposal we actually have.
+            tier_hint = gamma + 1
+            max_req_keep = gamma
         if tier_hint is not None and 2 <= int(tier_hint) <= stride:
             resolved_tier = _resolve_compact_tier(int(tier_hint))
             if resolved_tier is not None and resolved_tier <= stride:
@@ -228,7 +250,13 @@ def _schedule_layout(original, self, *args, **kwargs):
                 resolved_tier = _resolve_compact_tier(int(tier_hint))
                 if resolved_tier is not None and resolved_tier >= bs * (int(max_req_keep) + 1):
                     target_tier = min(target_tier, resolved_tier)
-            keep = _compute_keep(confidence, self, max_keep=max_req_keep)
+            if decoupled:
+                resolved_tier = _resolve_compact_tier(bs * (gamma + 1))
+                if resolved_tier is not None and resolved_tier >= bs * (gamma + 1):
+                    target_tier = resolved_tier
+            keep = _compute_keep(
+                confidence, self, max_keep=(gamma if decoupled else max_req_keep)
+            )
             cfg = getattr(self, '_schedule_cfg', None)
             floor = max(1, int(getattr(cfg, 'min_verify_len', 1)))
             cap = (keep + 1).clamp_(min=floor).to(dtype=layout.verify_lens.dtype)
@@ -248,6 +276,9 @@ def _schedule_layout(original, self, *args, **kwargs):
                 verify_lens=clamped,
                 graph_num_tokens=target_tier,
             )
+        if decoupled and tier_hint is None:
+            tier_hint = bs * (gamma + 1)
+            max_req_keep = max(1, gamma - 1)
         if layout is None and tier_hint is not None and max_req_keep is not None and int(max_req_keep) < gamma:
             resolved_tier = _resolve_compact_tier(int(tier_hint))
             if resolved_tier is not None and resolved_tier >= bs * (int(max_req_keep) + 1):
