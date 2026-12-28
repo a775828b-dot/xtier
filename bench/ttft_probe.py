@@ -7,6 +7,7 @@ import argparse
 import json
 import statistics
 import time
+import urllib.error
 import urllib.request
 
 from transformers import AutoTokenizer
@@ -26,7 +27,14 @@ rows = []
 for n in map(int, A.lengths.split(',')):
     times = []
     for r in range(A.repeat):
-        urllib.request.urlopen(urllib.request.Request(base + '/flush_cache', b''), timeout=60)
+        for _attempt in range(60):
+            try:
+                urllib.request.urlopen(urllib.request.Request(base + '/flush_cache', b''), timeout=60)
+                break
+            except urllib.error.HTTPError as e:
+                if e.code != 400 or _attempt == 59:
+                    raise
+                time.sleep(0.5)
         s = ids[r * 9973 % (len(ids) - n): r * 9973 % (len(ids) - n) + n]
         body = json.dumps(dict(input_ids=s, sampling_params=dict(max_new_tokens=1, temperature=0))).encode()
         t = time.time()
