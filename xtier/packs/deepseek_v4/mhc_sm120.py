@@ -456,7 +456,9 @@ def install(registry, hook_type):
     cap = torch.cuda.get_device_capability()
     if os.environ.get('XTIER_DS_MHC_POST_TRITON', '1') != '0' and cap[0] >= 8:
         registry.register(MHC_POST, _post_hook, hook_type.AROUND)
-    if _inplace_enabled() and cap[0] >= 10:
+    # SM89 (L20) runs the same Triton kernel (PTX fma/fma.rn.f32 only, no FP4/FP8 instr),
+    # so gate on the same baseline as the post hook instead of SM100+.
+    if _inplace_enabled() and cap[0] >= 8:
         registry.register(MHC_POST_COMBINE_NORM_PREFILL, _post_combine_norm_prefill_hook, hook_type.AROUND)
     if os.environ.get('XTIER_DS_MHC_BF16X3', '1') != '0' and cap == (12, 0):
         registry.register(REFRESH_MHC, _refresh_mhc_hook, hook_type.AROUND)
