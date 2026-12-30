@@ -129,7 +129,8 @@ fi
 # deep_gemm.get_paged_mqa_logits_metadata returns None on SM89 -> assert.
 # ---- Context / shared KV pool & 1M RoPE extension ----
 # At 1M context, SGLang reserves 2 sequence tokens internally and DSpark evaluates speculative
-# positions beyond the accepted tail, so extend physical RoPE tables to CONTEXT + 512.
+# positions beyond the accepted tail, so extend physical RoPE tables to CONTEXT + 512 and add
+# 512 reserved tokens to >=1M KV pools.
 # Mirrors configs/ds41-pro6000-tp2/run-ds-xtier.sh and configs/ds41-pro5000-nps4/run-ds-xtier.sh.
 CONTEXT=${CONTEXT:-262144}
 KV_POOL=${KV_POOL:-1572864}
@@ -143,6 +144,7 @@ else
   SEQ_LEN=$CONTEXT
   export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=0
 fi
+TOKEN_POOL=$((KV_POOL >= 1048576 ? KV_POOL + 512 : KV_POOL))
 
 ARGS=(
   --model-path "$M"
@@ -155,7 +157,7 @@ ARGS=(
   --max-running-requests ${MAX_REQ:-8}
   --chunked-prefill-size ${CHUNK:-32768} --max-prefill-tokens ${PREFILL_TOKENS:-32768}
   --prefill-max-requests ${PREFILL_REQ:-8} --cuda-graph-max-bs-decode ${GRAPH_BS:-8}
-  --context-length "$SEQ_LEN" --max-total-tokens "$KV_POOL"
+  --context-length "$SEQ_LEN" --max-total-tokens "$TOKEN_POOL"
   "${CTX_ARGS[@]}"
   --mem-fraction-static ${MEM:-0.88}
   --disable-shared-experts-fusion

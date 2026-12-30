@@ -38,6 +38,7 @@ _step_state = {
     'gpu_hit_host': None,     # 1-element pinned int32 for 1-step async zero-sync GPU suffix superblock relay
     'gpu_hit_ev': None,       # CUDA event tracking last async copy
     'gpu_hit_armed': False,
+    'worker': None,
 }
 
 
@@ -161,8 +162,12 @@ def widen_proposal(worker, out, bs: int):
         return out, None
     dblk = out.draft_block
     dt_narrow = dblk.draft_tokens
-    if dt_narrow is None or int(dt_narrow.shape[1]) >= vg:
+    if dt_narrow is None:
         return out, None
+    if int(dt_narrow.shape[1]) >= vg:
+        # Already widened on a decoupled worker: preserve the true draft_gamma so Recall
+        # keeps neural_gamma and superblock tier hints even if hook order is reversed.
+        return out, dg
 
     bufs: Optional[_WidenBuffers] = getattr(worker, '_xtier_widen_bufs', None)
     if bufs is None or bufs.max_bs < bs:
@@ -218,6 +223,82 @@ def widen_proposal(worker, out, bs: int):
     return wide_out, dg
 
 
+def _sync_widened_proposal(worker, out, bs: int, dg: int, *, clear_gpu_hit: bool) -> None:
+    """Sync widened proposal buffers into verify epilogue/verify_ids and publish base tier hint."""
+    dt_wide = out.draft_block.draft_tokens
+    gamma = int(dt_wide.shape[1])
+    epi = getattr(worker, '_verify_epilogue', None)
+    if epi is None:
+        vex = getattr(worker, '_verify_executor', None)
+        epi = getattr(vex, 'verify_epilogue', None) if vex is not None else None
+    epilogue_buf = getattr(epi, 'draft_tokens_buf', None)
+    if epilogue_buf is not None and epilogue_buf.numel() >= bs * gamma:
+        epilogue_buf[: bs * gamma].view(bs, gamma).copy_(dt_wide)
+    verify_ids = getattr(out, 'verify_ids', None)
+    if verify_ids is not None and verify_ids.dim() == 2 and verify_ids.shape[1] >= 1 + gamma:
+        verify_ids[:bs, 1 : 1 + gamma].copy_(dt_wide.to(verify_ids.dtype))
+    if clear_gpu_hit or bs != 1:
+        clear_gpu_superblock_hit()
+    base_tier = dg + 1
+    set_tier_hint(base_tier if bs == 1 else bs * base_tier, max_req_keep=dg)
+
+
+def _fallback_widen_after_propose(worker, kw, out, *, recall_ran_inside: bool):
+    """Widen decoupled proposals at the source when Recall is off or skips a batch."""
+    if worker is None or out is None:
+        return out
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return out
+    dg = getattr(worker, '_xtier_draft_gamma', None)
+    vg = getattr(worker, '_xtier_verify_gamma', None)
+    if dg is None or vg is None or dg >= vg:
+        return out
+    dblk = getattr(out, 'draft_block', None)
+    dt = getattr(dblk, 'draft_tokens', None)
+    if dt is None or dt.dim() != 2 or int(dt.shape[1]) >= vg:
+        return out
+    bs = int(kw['bs']) if kw.get('bs') is not None else int(dt.shape[0])
+    if bs <= 0:
+        return out
+    out, resolved_dg = widen_proposal(worker, out, bs)
+    if resolved_dg is not None:
+        _sync_widened_proposal(worker, out, bs, resolved_dg, clear_gpu_hit=recall_ran_inside)
+    return out
+
+
+def _make_superblock_propose(worker, inner):
+    recall_ran_inside = bool(getattr(inner, '__recall_wrapped__', False))
+
+    def propose(*args, **kw):
+        out = inner(*args, **kw)
+        return _fallback_widen_after_propose(worker, kw, out, recall_ran_inside=recall_ran_inside)
+
+    propose.__superblock_wrapped__ = True
+    return propose
+
+
+def _wrap_proposer(worker, prop) -> None:
+    if prop is None or getattr(prop.propose, '__superblock_wrapped__', False):
+        return
+    _step_state['worker'] = worker
+    try:
+        prop.propose = _make_superblock_propose(worker, prop.propose)
+    except (AttributeError, TypeError):
+        pcls = type(prop)
+        if not getattr(pcls.propose, '__superblock_wrapped__', False):
+            inner = pcls.propose
+            recall_ran_inside = bool(getattr(inner, '__recall_wrapped__', False))
+
+            def propose(self_, *a2, **kw2):
+                out = inner(self_, *a2, **kw2)
+                return _fallback_widen_after_propose(
+                    _step_state.get('worker'), kw2, out, recall_ran_inside=recall_ran_inside
+                )
+
+            propose.__superblock_wrapped__ = True
+            pcls.propose = propose
+
+
 def _around_decode_num_tokens_per_req(original, self, *args, **kwargs):
     """Pin DSpark draft ModelRunner capture width to native draft_gamma when decoupled from verify_stride."""
     if getattr(self, 'spec_algorithm', None) is not None and self.spec_algorithm.is_dspark() and getattr(self, 'is_draft_worker', False):
@@ -269,6 +350,9 @@ def _after_worker_init(result, self, *args, **kwargs):
         hf_cfg = self.draft_model_runner.model_config.hf_config
         dg = resolve_draft_gamma(hf_cfg, vg)
         if dg is None or dg >= vg:
+            _step_state['draft_gamma'] = None
+            _step_state['verify_gamma'] = None
+            set_tier_hint(None, None)
             return result
         from sglang.srt.speculative.draft_worker_common import make_draft_block_spec_info
 
@@ -285,6 +369,7 @@ def _after_worker_init(result, self, *args, **kwargs):
         self._xtier_verify_gamma = vg
         _step_state['draft_gamma'] = dg
         _step_state['verify_gamma'] = vg
+        _wrap_proposer(self, prop)
         logger.info(
             'xtier superblock: decoupled DSpark draft_gamma=%d (query=%d) vs target verify_gamma=%d (stride=%d)',
             dg, draft_q, vg, self.verify_num_draft_tokens,

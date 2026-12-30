@@ -151,29 +151,53 @@ def _schedule_layout(original, self, *args, **kwargs):
     if _state.pop('dirty', False):   # the accepts after the previous verify have read its caps
         _state['caps'].fill_(_state['stride'])
         _state['trunc'] = False
-    confidence = kwargs.get('confidence')
-    if confidence is None:
-        return layout
     stride = _state['stride']
-    bs, gamma = confidence.shape
-    if bs > MAX_BS or bs * stride > _state['flags'].numel():
-        return layout
-    # Decoupled superblock (draft_gamma < verify_gamma) without a widen source
-    # (Recall): the draft proposal is narrower than the verify stride, so the
-    # stride-wide tier cannot be filled.  Re-tile onto the base tier instead.
-    decoupled = False
-    if gamma + 1 != stride:
-        from xtier.packs.speculative import dspark_superblock as _sb_probe
+    confidence = kwargs.get('confidence')
 
-        dg, vg = _sb_probe.get_decoupled_gammas()
-        decoupled = (
-            dg is not None
-            and vg is not None
-            and int(dg) == int(gamma)
-            and int(vg) + 1 == int(stride)
-        )
-        if not decoupled:
+    from xtier.packs.speculative import dspark_superblock as _sb
+
+    tier_hint = _sb.get_tier_hint()
+    max_req_keep = _sb.get_max_req_keep()
+
+    if confidence is None:
+        if self.mode_value != 'compact' or tier_hint is None:
             return layout
+        req_idx = kwargs.get('req_pool_indices')
+        if req_idx is not None:
+            bs = int(req_idx.shape[0])
+            dev = kwargs.get('device') or req_idx.device
+        elif layout is not None and getattr(layout, 'verify_lens', None) is not None:
+            bs = int(layout.verify_lens.shape[0])
+            dev = layout.verify_lens.device
+        else:
+            return layout
+        gamma = stride - 1
+        decoupled = False
+    else:
+        bs, gamma = confidence.shape
+        dev = confidence.device
+        # Defensive narrow-confidence fallback when decoupled draft_gamma < verify_gamma
+        # (dspark_superblock widens proposals at the source, so normal steps see gamma + 1 == stride).
+        decoupled = False
+        if gamma + 1 != stride:
+            dg, vg = _sb.get_decoupled_gammas()
+            decoupled = (
+                dg is not None
+                and vg is not None
+                and int(dg) == int(gamma)
+                and int(vg) + 1 == int(stride)
+            )
+            if not decoupled:
+                return layout
+
+    if bs <= 0 or bs > MAX_BS or bs * stride > _state['flags'].numel():
+        return layout
+
+    def _keep(max_keep: Optional[int] = None) -> torch.Tensor:
+        k_lim = gamma if max_keep is None else max(1, min(gamma, int(max_keep)))
+        if THRESHOLD <= 0 or confidence is None:
+            return torch.full((bs,), k_lim, dtype=torch.int32, device=dev)
+        return _compute_keep(confidence, self, max_keep=k_lim)
 
     def _resolve_compact_tier(target_tokens: int) -> Optional[int]:
         if hasattr(self, '_compact_graph_tier'):
@@ -198,21 +222,14 @@ def _schedule_layout(original, self, *args, **kwargs):
         and layout is not None
         and hasattr(type(layout), 'from_verify_lens_device')
     ):
-        from xtier.packs.speculative import dspark_superblock as _sb
-
-        tier_hint = _sb.get_tier_hint()
-        max_req_keep = _sb.get_max_req_keep()
         if tier_hint is None and decoupled:
-            # No widen source (Recall disabled): fall back to the base tier
-            # (anchor + draft_gamma tokens) so the verify width matches the
-            # proposal we actually have.
             tier_hint = gamma + 1
             max_req_keep = gamma
         if tier_hint is not None and 2 <= int(tier_hint) <= stride:
             resolved_tier = _resolve_compact_tier(int(tier_hint))
             if resolved_tier is not None and resolved_tier <= stride:
                 k_lim = min(resolved_tier - 1, int(max_req_keep) if max_req_keep is not None else (resolved_tier - 1))
-                keep = _compute_keep(confidence, self, max_keep=k_lim)
+                keep = _keep(max_keep=k_lim)
                 cfg = getattr(self, '_schedule_cfg', None)
                 floor = max(1, int(getattr(cfg, 'min_verify_len', 1)))
                 vlen = (keep + 1).clamp_(min=floor, max=resolved_tier).to(dtype=layout.verify_lens.dtype)
@@ -236,27 +253,27 @@ def _schedule_layout(original, self, *args, **kwargs):
     # compact scatter offsets, epilogue accept/commit, and padding-row MoE skip stay 100% consistent (zero CPU sync).
     # Also rescues step-1 verify-all batches when SGLang returned layout=None because bs*stride (e.g. 4*12=48) > max_tier (24).
     if self.mode_value == 'compact' and bs >= 2:
-        from xtier.packs.speculative import dspark_superblock as _sb
-
-        tier_hint = _sb.get_tier_hint()
-        max_req_keep = _sb.get_max_req_keep()
+        if tier_hint is None and decoupled:
+            tier_hint = bs * (gamma + 1)
+            max_req_keep = gamma
+        capped_superblock = (
+            tier_hint is not None
+            and max_req_keep is not None
+            and int(max_req_keep) < stride - 1
+        )
+        if THRESHOLD <= 0 and not capped_superblock:
+            return layout
         if (
             layout is not None
             and getattr(layout, 'verify_lens', None) is not None
             and hasattr(type(layout), 'from_verify_lens_device')
         ):
             target_tier = int(layout.graph_num_tokens)
-            if tier_hint is not None and max_req_keep is not None and int(max_req_keep) < gamma:
+            if capped_superblock:
                 resolved_tier = _resolve_compact_tier(int(tier_hint))
                 if resolved_tier is not None and resolved_tier >= bs * (int(max_req_keep) + 1):
                     target_tier = min(target_tier, resolved_tier)
-            if decoupled:
-                resolved_tier = _resolve_compact_tier(bs * (gamma + 1))
-                if resolved_tier is not None and resolved_tier >= bs * (gamma + 1):
-                    target_tier = resolved_tier
-            keep = _compute_keep(
-                confidence, self, max_keep=(gamma if decoupled else max_req_keep)
-            )
+            keep = _keep(max_keep=(int(max_req_keep) if capped_superblock else max_req_keep))
             cfg = getattr(self, '_schedule_cfg', None)
             floor = max(1, int(getattr(cfg, 'min_verify_len', 1)))
             cap = (keep + 1).clamp_(min=floor).to(dtype=layout.verify_lens.dtype)
@@ -276,15 +293,12 @@ def _schedule_layout(original, self, *args, **kwargs):
                 verify_lens=clamped,
                 graph_num_tokens=target_tier,
             )
-        if decoupled and tier_hint is None:
-            tier_hint = bs * (gamma + 1)
-            max_req_keep = max(1, gamma - 1)
-        if layout is None and tier_hint is not None and max_req_keep is not None and int(max_req_keep) < gamma:
+        if layout is None and capped_superblock:
             resolved_tier = _resolve_compact_tier(int(tier_hint))
             if resolved_tier is not None and resolved_tier >= bs * (int(max_req_keep) + 1):
                 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 
-                keep = _compute_keep(confidence, self, max_keep=int(max_req_keep))
+                keep = _keep(max_keep=int(max_req_keep))
                 cfg = getattr(self, '_schedule_cfg', None)
                 floor = max(1, int(getattr(cfg, 'min_verify_len', 1)))
                 vlen = (keep + 1).clamp_(min=floor, max=int(max_req_keep) + 1).to(dtype=torch.int32)
@@ -303,6 +317,8 @@ def _schedule_layout(original, self, *args, **kwargs):
                     verify_lens=vlen,
                     graph_num_tokens=resolved_tier,
                 )
+    if THRESHOLD <= 0 or confidence is None:
+        return layout
     # Static verify (layout is None) OR compact single-request full-block (where SGLang skips budgeting and
     # compact row indexing for request 0 is identical to strided [0..keep]).
     eligible_static = layout is None and self.mode_value == 'static'
@@ -314,7 +330,7 @@ def _schedule_layout(original, self, *args, **kwargs):
     )
     if not (eligible_static or eligible_compact_b1):
         return layout
-    keep = _compute_keep(confidence, self)
+    keep = _compute_keep(confidence, self, max_keep=max_req_keep)
     _state['caps'][:bs].copy_(keep + 1)
     _state.update(keep=keep, dirty=True, trunc=True)
     if not _state.get('logged'):
@@ -403,5 +419,9 @@ def install(registry, hook_type):
         registry.register(f'{EXECUTOR}.run_non_compact', _run_with_flags, hook_type.AROUND)
         registry.register(f'{EXECUTOR}.run_compact', _run_with_flags, hook_type.AROUND)
     elif compact:
+        from xtier.packs.speculative import dspark_superblock as _sb
+
         registry.register(f'{WORKER}.alloc_memory_pool', _alloc_memory_pool, hook_type.AFTER)
+        if _sb.enabled():
+            registry.register(f'{PLANNER}.schedule_layout', _schedule_layout, hook_type.AROUND)
         registry.register(f'{EXECUTOR}.run_compact', _run_with_flags, hook_type.AROUND)

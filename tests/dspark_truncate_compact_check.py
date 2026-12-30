@@ -145,4 +145,119 @@ vals = [mono[k] for k in sorted(mono)]
 assert vals[0] == 0.0, f'expected anchor 0.0, got {vals[0]}'
 assert all(vals[i] <= vals[i + 1] + 1e-12 for i in range(len(vals) - 1)), f'not monotone: {vals}'
 
+# 5. Decoupled superblock (draft_gamma=5, verify_gamma=11, stride=12) compact tier & rescue tests
+from xtier.packs.speculative import dspark_superblock as sb  # noqa: E402
+
+STRIDE_SB = 12
+DG_SB = 5
+VG_SB = 11
+saved_sb_state = dict(sb._step_state)
+saved_threshold = dt.THRESHOLD
+try:
+    worker_sb = NS(verify_num_draft_tokens=STRIDE_SB, device=DEV)
+    dt._alloc_memory_pool(None, worker_sb)
+    tiers_sb = [6, 12, 18, 24]
+
+    def _resolve_tier(n):
+        for t in tiers_sb:
+            if t >= int(n):
+                return t
+        return None
+
+    planner_sb = NS(
+        mode_value='compact',
+        _schedule_cfg=NS(min_verify_len=1),
+        _tp_sync=None,
+        _compact_graph_tier=_resolve_tier,
+    )
+    sb._step_state['draft_gamma'] = DG_SB
+    sb._step_state['verify_gamma'] = VG_SB
+
+    # 5a. bs==1 prose (tier_hint=6, max_req_keep=5) on widened [1, 11] confidence
+    sb.set_tier_hint(6, max_req_keep=DG_SB)
+    conf_hi5_wide = torch.tensor([[0.95] * DG_SB + [0.0] * (VG_SB - DG_SB)], dtype=torch.float32, device=DEV)
+    layout_b1_12 = _FakeLayout([12], graph_num_tokens=12, full_block=True, total_known=12)
+    out_sb_b1 = dt._schedule_layout(lambda self, **kw: layout_b1_12, planner_sb, confidence=conf_hi5_wide)
+    assert out_sb_b1.graph_num_tokens == 6 and out_sb_b1.verify_lens.cpu().tolist() == [6], (
+        out_sb_b1.graph_num_tokens, out_sb_b1.verify_lens.cpu().tolist()
+    )
+
+    # 5b. bs==1 superblock hit (tier_hint=12, max_req_keep=11) unlocks full 12-token verify
+    sb.set_tier_hint(12, max_req_keep=VG_SB)
+    conf_hi11_wide = torch.tensor([[0.95] * VG_SB], dtype=torch.float32, device=DEV)
+    out_sb_hit = dt._schedule_layout(lambda self, **kw: layout_b1_12, planner_sb, confidence=conf_hi11_wide)
+    assert out_sb_hit.graph_num_tokens == 12 and out_sb_hit.verify_lens.cpu().tolist() == [12], (
+        out_sb_hit.graph_num_tokens, out_sb_hit.verify_lens.cpu().tolist()
+    )
+
+    # 5c. bs==4 verify-all rescue (layout=None, tier_hint=24, max_req_keep=5) keeps all 5 draft tokens (vlen=6, NOT 5!)
+    sb.set_tier_hint(24, max_req_keep=DG_SB)
+    conf_b4_wide = torch.cat([conf_hi5_wide] * 4, dim=0)
+    out_b4_rescue = dt._schedule_layout(lambda self, **kw: None, planner_sb, confidence=conf_b4_wide)
+    assert out_b4_rescue is not None
+    assert out_b4_rescue.graph_num_tokens == 24 and out_b4_rescue.verify_lens.cpu().tolist() == [6, 6, 6, 6], (
+        out_b4_rescue.graph_num_tokens, out_b4_rescue.verify_lens.cpu().tolist()
+    )
+
+    # 5d. bs==2 already budgeted to smaller tier (graph_num_tokens=6 < resolved_tier=12): MUST keep min(6, 12) == 6!
+    sb.set_tier_hint(12, max_req_keep=DG_SB)
+    layout_b2_small = _FakeLayout([3, 3], graph_num_tokens=6, full_block=False, total_known=None)
+    conf_b2_wide = torch.cat([conf_hi5_wide] * 2, dim=0)
+    out_b2_keep_small = dt._schedule_layout(lambda self, **kw: layout_b2_small, planner_sb, confidence=conf_b2_wide)
+    assert out_b2_keep_small.graph_num_tokens == 6 and out_b2_keep_small.verify_lens.cpu().tolist() == [3, 3], (
+        out_b2_keep_small.graph_num_tokens, out_b2_keep_small.verify_lens.cpu().tolist()
+    )
+
+    # 5e. Defensive narrow-confidence fallback ([bs, 5] with stride=12, tier_hint=None):
+    #     keeps full gamma=5 draft tokens (vlen=6, NOT gamma-1=4!) and never inflates target_tier.
+    sb.set_tier_hint(None, None)
+    conf_b4_narrow = torch.full((4, DG_SB), 0.95, dtype=torch.float32, device=DEV)
+    out_b4_narrow = dt._schedule_layout(lambda self, **kw: None, planner_sb, confidence=conf_b4_narrow)
+    assert out_b4_narrow is not None
+    assert out_b4_narrow.graph_num_tokens == 24 and out_b4_narrow.verify_lens.cpu().tolist() == [6, 6, 6, 6], (
+        out_b4_narrow.graph_num_tokens, out_b4_narrow.verify_lens.cpu().tolist()
+    )
+    conf_b2_narrow = torch.full((2, DG_SB), 0.95, dtype=torch.float32, device=DEV)
+    out_b2_narrow_small = dt._schedule_layout(lambda self, **kw: layout_b2_small, planner_sb, confidence=conf_b2_narrow)
+    assert out_b2_narrow_small.graph_num_tokens == 6 and out_b2_narrow_small.verify_lens.cpu().tolist() == [3, 3], (
+        out_b2_narrow_small.graph_num_tokens, out_b2_narrow_small.verify_lens.cpu().tolist()
+    )
+
+    # 5f. XTIER_DSPARK_TRUNCATE=0 (THRESHOLD=0.0) in compact mode:
+    #     non-decoupled returns layout untouched; decoupled honors tier_hint (with or without confidence) without truncating.
+    dt.THRESHOLD = 0.0
+    sb.set_tier_hint(None, None)
+    layout_b2_12 = _FakeLayout([12, 12], graph_num_tokens=24, full_block=True, total_known=24)
+    out_t0_noop = dt._schedule_layout(lambda self, **kw: layout_b2_12, planner_sb, confidence=conf_b2_wide)
+    assert out_t0_noop is layout_b2_12
+
+    sb.set_tier_hint(6, max_req_keep=DG_SB)
+    conf_low_wide = torch.full((1, VG_SB), 0.1, dtype=torch.float32, device=DEV)
+    out_t0_b1 = dt._schedule_layout(lambda self, **kw: layout_b1_12, planner_sb, confidence=conf_low_wide)
+    assert out_t0_b1.graph_num_tokens == 6 and out_t0_b1.verify_lens.cpu().tolist() == [6], (
+        out_t0_b1.graph_num_tokens, out_t0_b1.verify_lens.cpu().tolist()
+    )
+    out_t0_b1_noconf = dt._schedule_layout(
+        lambda self, **kw: layout_b1_12,
+        planner_sb,
+        confidence=None,
+        req_pool_indices=torch.zeros((1,), dtype=torch.int64, device=DEV),
+        device=DEV,
+    )
+    assert out_t0_b1_noconf.graph_num_tokens == 6 and out_t0_b1_noconf.verify_lens.cpu().tolist() == [6], (
+        out_t0_b1_noconf.graph_num_tokens, out_t0_b1_noconf.verify_lens.cpu().tolist()
+    )
+
+    sb.set_tier_hint(24, max_req_keep=DG_SB)
+    conf_b4_low = torch.full((4, VG_SB), 0.1, dtype=torch.float32, device=DEV)
+    out_t0_b4 = dt._schedule_layout(lambda self, **kw: None, planner_sb, confidence=conf_b4_low)
+    assert out_t0_b4 is not None
+    assert out_t0_b4.graph_num_tokens == 24 and out_t0_b4.verify_lens.cpu().tolist() == [6, 6, 6, 6], (
+        out_t0_b4.graph_num_tokens, out_t0_b4.verify_lens.cpu().tolist()
+    )
+finally:
+    dt.THRESHOLD = saved_threshold
+    sb._step_state.clear()
+    sb._step_state.update(saved_sb_state)
+
 print('DSPARK-TRUNCATE-COMPACT-CHECK PASS')

@@ -260,6 +260,9 @@ def test_superblock_decouple_and_widen():
     )
     wide, resolved_dg = sb.widen_proposal(worker, prop, bs)
     assert resolved_dg == 5
+    # Idempotency on an already-widened proposal: still returns true draft_gamma (5), never None.
+    wide_again, resolved_dg_again = sb.widen_proposal(worker, wide, bs)
+    assert wide_again is wide and resolved_dg_again == 5
     assert wide.draft_block.draft_tokens.shape == (bs, vg)
     assert torch.equal(wide.draft_block.draft_tokens[:, :dg], dt)
     assert wide.confidence.shape == (bs, vg)
@@ -285,8 +288,268 @@ def test_superblock_decouple_and_widen():
     print('  [PASS] Superblock decouple (5 vs 12), widening, NotNaN logits, and async GPU relay verified')
 
 
+def test_decoupled_propose_recall_off_and_on():
+    import os
+    from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult, DraftProposal
+    from xtier.packs import speculative as spec_pack
+    from xtier.packs.speculative.recall import runtime as recall_rt
+
+    dev = torch.device('cuda')
+    dg, vg, V = 5, 11, 1024
+
+    # 1. Verify install() registers Recall BEFORE dspark_superblock on DSparkWorkerV2.__init__
+    #    so Recall wraps prop.propose on the inside and superblock fallback wraps on the outside.
+    reg_log = []
+
+    class _FakeReg:
+        def register(self, target, hook, hook_type):
+            reg_log.append((target, hook, hook_type))
+
+    class _FakeHT:
+        BEFORE = 'before'
+        AFTER = 'after'
+        AROUND = 'around'
+        REPLACE = 'replace'
+
+    saved_recall_env = {k: os.environ.get(k) for k in ('XTIER_RECALL', 'XTIER_RECALL_BACKEND', 'XTIER_RECALL_CHAIN')}
+    saved_recall_state = {k: recall_rt._state.get(k) for k in ('engine', 'gpu_pool', 'worker', 'recall_hot')}
+    saved_sb_state = dict(sb._step_state)
+    try:
+        os.environ['XTIER_RECALL'] = '1'
+        os.environ['XTIER_RECALL_BACKEND'] = 'memory'
+        os.environ['XTIER_RECALL_CHAIN'] = '1'
+        spec_pack.install(_FakeReg(), _FakeHT)
+        worker_init_hooks = [h for t, h, _ in reg_log if t.endswith('DSparkWorkerV2.__init__')]
+        assert recall_rt._after_dspark_worker_init in worker_init_hooks, worker_init_hooks
+        assert sb._after_worker_init in worker_init_hooks, worker_init_hooks
+        assert worker_init_hooks.index(recall_rt._after_dspark_worker_init) < worker_init_hooks.index(
+            sb._after_worker_init
+        ), f'Recall must register before dspark_superblock: {worker_init_hooks}'
+
+        def _make_worker_and_proposer():
+            state = {'greedy': True, 'with_conf': True, 'last_dt': None, 'last_anchor': None}
+
+            class _FakeProposer:
+                def __init__(self):
+                    self.gamma = vg
+                    self.query_token_num = vg
+                    self._draft_block_spec_info = None
+                    self._draft_block_ids_buf = object()
+
+                def propose(self, *, batch, bs, sampling_info=None, **_kw):
+                    g = int(self.gamma)
+                    anchors = torch.tensor(
+                        [int(r.origin_input_ids[-1]) for r in batch.reqs[:bs]],
+                        dtype=torch.int64,
+                        device=dev,
+                    )
+                    dt_n = torch.arange(500, 500 + bs * g, dtype=torch.int64, device=dev).view(bs, g)
+                    block_ids = torch.cat([anchors.unsqueeze(1), dt_n[:, : max(0, g - 1)]], dim=1).contiguous()
+                    conf = torch.full((bs, g), 0.85, dtype=torch.float32, device=dev) if state['with_conf'] else None
+                    cl = None if state['greedy'] else torch.randn((bs, g, V), dtype=torch.bfloat16, device=dev)
+                    gmask = torch.full((bs,), state['greedy'], dtype=torch.bool, device=dev)
+                    temps = torch.full((bs,), 0.0 if state['greedy'] else 0.7, dtype=torch.float32, device=dev)
+                    state['last_dt'] = dt_n.clone()
+                    state['last_anchor'] = anchors.clone()
+                    return DraftProposal(
+                        draft_block_ids=block_ids,
+                        draft_block=DraftBlockResult(
+                            draft_tokens=dt_n,
+                            corrected_logits=cl,
+                            greedy_mask=gmask,
+                            temperatures=temps,
+                            greedy_draft=state['greedy'],
+                            vocab_shard=None,
+                            noise=None,
+                        ),
+                        confidence=conf,
+                        confidence_raw=None,
+                        acceptance_features=None,
+                        folded=True,
+                        verify_ids=None,
+                    )
+
+            prop = _FakeProposer()
+            epi_buf = torch.full((8 * vg,), -1, dtype=torch.int64, device=dev)
+            worker = SimpleNamespace(
+                _hosts_draft=True,
+                gamma=vg,
+                verify_num_draft_tokens=vg + 1,
+                sample_from_anchor=True,
+                device=dev,
+                draft_model_runner=SimpleNamespace(model_config=SimpleNamespace(hf_config=SimpleNamespace(dspark_block_size=dg))),
+                _proposer=prop,
+                _verify_epilogue=SimpleNamespace(max_bs=8, draft_tokens_buf=epi_buf),
+            )
+            return worker, prop, epi_buf, state
+
+        def _req(rid, toks, idx=0):
+            return SimpleNamespace(rid=rid, origin_input_ids=list(toks), output_ids=[], req_pool_idx=idx, finished=lambda: False)
+
+        def _batch(reqs, *, has_grammar=False):
+            return SimpleNamespace(
+                reqs=reqs,
+                seq_lens=torch.tensor([len(r.origin_input_ids) - 1 for r in reqs], dtype=torch.int64, device=dev),
+                has_grammar=has_grammar,
+            )
+
+        # 2. XTIER_RECALL=0 path: dspark_superblock alone widens proposals at source (greedy, sampled, conf=None, bs=1/4).
+        os.environ['XTIER_RECALL'] = '0'
+        worker0, prop0, epi0, st0 = _make_worker_and_proposer()
+        sb._after_worker_init(None, worker0)
+        assert prop0.gamma == dg and worker0._xtier_draft_gamma == dg and worker0._xtier_verify_gamma == vg
+        assert getattr(prop0.propose, '__superblock_wrapped__', False) is True
+
+        prose_req = _req('p0', [300, 301, 302, 303, 304, 305, 306, 307], idx=0)
+        for greedy, with_conf in ((True, True), (False, True), (True, False)):
+            st0['greedy'], st0['with_conf'] = greedy, with_conf
+            epi0.fill_(-1)
+            out1 = prop0.propose(
+                batch=_batch([prose_req]),
+                bs=1,
+                sampling_info=SimpleNamespace(facts=SimpleNamespace(all_greedy=greedy)),
+            )
+            assert out1.draft_block.draft_tokens.shape == (1, vg)
+            assert torch.equal(out1.draft_block.draft_tokens[:, :dg], st0['last_dt'])
+            assert torch.all(out1.draft_block.draft_tokens[:, dg:] == 0)
+            assert out1.verify_ids.shape == (1, vg + 1)
+            assert torch.equal(out1.verify_ids[:, 0], st0['last_anchor'])
+            assert torch.equal(out1.verify_ids[:, 1 : 1 + dg], st0['last_dt'])
+            assert torch.equal(epi0[:vg], out1.draft_block.draft_tokens[0])
+            assert sb.get_tier_hint() == dg + 1 and sb.get_max_req_keep() == dg
+            if with_conf:
+                assert out1.confidence.shape == (1, vg) and torch.all(out1.confidence[:, dg:] == 0.0)
+            else:
+                assert out1.confidence is None
+            if not greedy:
+                cl = out1.draft_block.corrected_logits
+                assert cl.shape == (1, vg, V)
+                ext_p = torch.softmax(cl[:, dg:, :].float(), dim=-1)
+                assert torch.isfinite(ext_p).all() and torch.allclose(ext_p[:, :, 0], torch.ones((1, vg - dg), device=dev))
+
+        # bs=4 without Recall -> widened [4, 11], epilogue synced, tier_hint = 4 * 6 = 24, max_req_keep = 5.
+        st0['greedy'], st0['with_conf'] = False, True
+        epi0.fill_(-1)
+        reqs4 = [_req(f'b4_{i}', [400 + i * 20 + k for k in range(10)], idx=i) for i in range(4)]
+        out4 = prop0.propose(
+            batch=_batch(reqs4),
+            bs=4,
+            sampling_info=SimpleNamespace(facts=SimpleNamespace(all_greedy=False)),
+        )
+        assert out4.draft_block.draft_tokens.shape == (4, vg)
+        assert out4.verify_ids.shape == (4, vg + 1)
+        assert torch.equal(epi0[: 4 * vg].view(4, vg), out4.draft_block.draft_tokens)
+        assert sb.get_tier_hint() == 4 * (dg + 1) and sb.get_max_req_keep() == dg
+
+        # 3. XTIER_RECALL=1 path in BOTH hook orders: standard (recall->superblock) AND reversed (superblock->recall).
+        os.environ['XTIER_RECALL'] = '1'
+        for order in ('recall_then_superblock', 'superblock_then_recall'):
+            recall_rt._state['engine'] = None
+            recall_rt._state['gpu_pool'] = None
+            recall_rt._state['recall_hot'] = frozenset()
+            sb.clear_gpu_superblock_hit()
+            sb.set_tier_hint(None, None)
+
+            worker1, prop1, epi1, st1 = _make_worker_and_proposer()
+            if order == 'recall_then_superblock':
+                recall_rt._after_dspark_worker_init(None, worker1)
+                sb._after_worker_init(None, worker1)
+            else:
+                sb._after_worker_init(None, worker1)
+                recall_rt._after_dspark_worker_init(None, worker1)
+
+            # 3a. Prose miss (bs=1) -> tier_hint=6, max_req_keep=5, epilogue synced.
+            st1['greedy'], st1['with_conf'] = True, True
+            epi1.fill_(-1)
+            r_prose = _req(f'prose_{order}', [700, 701, 702, 703, 704, 705, 706, 707, 708, 709], idx=0)
+            out_p = prop1.propose(
+                batch=_batch([r_prose]),
+                bs=1,
+                sampling_info=SimpleNamespace(facts=SimpleNamespace(all_greedy=True)),
+            )
+            assert out_p.draft_block.draft_tokens.shape == (1, vg), order
+            assert torch.equal(epi1[:vg], out_p.draft_block.draft_tokens[0]), order
+            assert sb.get_tier_hint() == 6 and sb.get_max_req_keep() == 5, (
+                order, sb.get_tier_hint(), sb.get_max_req_keep()
+            )
+
+            # 3b. CPU superblock hit (bs=1, 8-gram [10..17] followed by 11 tokens [18..28]) -> tier_hint=12, max_req_keep=11!
+            st1['greedy'], st1['with_conf'] = True, True
+            epi1.fill_(-1)
+            sb_toks = list(range(10, 29)) + [90, 91] + list(range(10, 18))
+            r_super = _req(f'super_{order}', sb_toks, idx=0)
+            out_s = prop1.propose(
+                batch=_batch([r_super]),
+                bs=1,
+                sampling_info=SimpleNamespace(facts=SimpleNamespace(all_greedy=True)),
+            )
+            torch.cuda.synchronize()
+            assert sb.get_tier_hint() == 12 and sb.get_max_req_keep() == 11, (
+                order, sb.get_tier_hint(), sb.get_max_req_keep()
+            )
+            assert out_s.draft_block.draft_tokens[0].tolist() == list(range(18, 29)), (
+                order, out_s.draft_block.draft_tokens[0].tolist()
+            )
+            assert torch.equal(epi1[:vg], out_s.draft_block.draft_tokens[0]), order
+            assert torch.equal(out_s.verify_ids[0, 1:], out_s.draft_block.draft_tokens[0]), order
+
+            # 3c. Async GPU superblock hit relay (bs=1) -> next prose step still unlocks tier_hint=12, max_req_keep=11!
+            ow_hit = torch.zeros((vg,), dtype=torch.uint8, device=dev)
+            ow_hit[8] = 1
+            sb.record_gpu_superblock_hit_async(ow_hit, min_col=dg + 2)
+            torch.cuda.synchronize()
+            r_prose2 = _req(f'prose2_{order}', [750, 751, 752, 753, 754, 755, 756, 757, 758, 759], idx=0)
+            prop1.propose(
+                batch=_batch([r_prose2]),
+                bs=1,
+                sampling_info=SimpleNamespace(facts=SimpleNamespace(all_greedy=True)),
+            )
+            assert sb.get_tier_hint() == 12 and sb.get_max_req_keep() == 11, (
+                order, sb.get_tier_hint(), sb.get_max_req_keep()
+            )
+
+            # 3d. Recall enabled but batch has_grammar=True (Recall skips): fallback still widens, syncs epilogue,
+            #     provides NotNaN extension logits, and sets base tier hint (6 for bs=1, 12 for bs=2)!
+            st1['greedy'], st1['with_conf'] = False, True
+            epi1.fill_(-1)
+            out_g1 = prop1.propose(
+                batch=_batch([r_prose], has_grammar=True),
+                bs=1,
+                sampling_info=SimpleNamespace(facts=SimpleNamespace(all_greedy=False)),
+            )
+            assert out_g1.draft_block.draft_tokens.shape == (1, vg), order
+            assert torch.equal(epi1[:vg], out_g1.draft_block.draft_tokens[0]), order
+            assert sb.get_tier_hint() == 6 and sb.get_max_req_keep() == 5, (
+                order, sb.get_tier_hint(), sb.get_max_req_keep()
+            )
+            ext_pg = torch.softmax(out_g1.draft_block.corrected_logits[:, dg:, :].float(), dim=-1)
+            assert torch.isfinite(ext_pg).all() and torch.allclose(ext_pg[:, :, 0], torch.ones((1, vg - dg), device=dev))
+
+            out_g2 = prop1.propose(
+                batch=_batch([r_prose, r_prose2], has_grammar=True),
+                bs=2,
+                sampling_info=SimpleNamespace(facts=SimpleNamespace(all_greedy=False)),
+            )
+            assert out_g2.draft_block.draft_tokens.shape == (2, vg), order
+            assert sb.get_tier_hint() == 12 and sb.get_max_req_keep() == 5, (
+                order, sb.get_tier_hint(), sb.get_max_req_keep()
+            )
+
+        print('  [PASS] Decoupled propose verified for XTIER_RECALL=0 and XTIER_RECALL=1 (both hook orders, prose/superblock/grammar)')
+    finally:
+        for k, v in saved_recall_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        recall_rt._state.update(saved_recall_state)
+        sb._step_state.clear()
+        sb._step_state.update(saved_sb_state)
+
+
 if __name__ == '__main__':
     test_stochastic_sam_mix_tvd_zero()
     test_dinkelbach_renewal()
     test_superblock_decouple_and_widen()
+    test_decoupled_propose_recall_off_and_on()
     print('PASS dspark_superblock_check')

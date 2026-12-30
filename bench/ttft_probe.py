@@ -29,7 +29,7 @@ for n in map(int, A.lengths.split(',')):
     for r in range(A.repeat):
         for _attempt in range(60):
             try:
-                urllib.request.urlopen(urllib.request.Request(base + '/flush_cache', b''), timeout=60)
+                urllib.request.urlopen(urllib.request.Request(base + '/flush_cache', b''), timeout=60).read()
                 break
             except urllib.error.HTTPError as e:
                 if e.code != 400 or _attempt == 59:

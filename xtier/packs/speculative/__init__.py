@@ -77,11 +77,15 @@ def _renorm(original, next_token_logits, sampling_info, use_rejection_sampling, 
 def install(registry, hook_type):
     from xtier.packs.speculative import dspark_online, dspark_superblock, dspark_truncate, recall, thinking_grammar
 
+    # Register Recall before dspark_superblock so DSparkWorkerV2.__init__ wraps
+    # prop.propose with Recall on the inside and superblock fallback widening on
+    # the outside (zero overhead when Recall widens; safe fallback when Recall is
+    # off or skips a batch such as grammar-constrained decode).
+    recall.install(registry, hook_type)
     dspark_superblock.install(registry, hook_type)
     dspark_truncate.install(registry, hook_type)
     dspark_online.install(registry, hook_type)
     thinking_grammar.install(registry, hook_type)
-    recall.install(registry, hook_type)
     hot_rs = os.environ.get('XTIER_SPEC_HOT_RS', '1') != '0'
     if hot_rs:
         registry.register(f'{WORKER}.alloc_memory_pool', _alloc_memory_pool, hook_type.AROUND)
