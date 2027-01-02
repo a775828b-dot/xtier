@@ -58,6 +58,7 @@
 import ctypes
 import functools
 import logging
+import math
 import os
 import threading
 
@@ -84,6 +85,11 @@ ACT_QUANT = 'sglang.kernels.ops.quantization.act_quant_triton.act_quant'
 BLOCK_FP8_TRITON = 'sglang.kernels.ops.gemm.fp8_kernel.w8a8_block_fp8_matmul_triton'
 SWA_PREPARE_CACHE = 'sglang.srt.mem_cache.unified_cache.components.swa.SWAComponent.prepare_for_caching_req'
 EAGLE_CAPTURE_GRAPHS = 'sglang.srt.speculative.eagle_worker_v2.EagleDraftWorker._capture_cuda_graphs'
+SCHED_ARM_INTERVAL = 'sglang.srt.managers.scheduler.Scheduler._arm_prefill_decode_interval'
+SCHED_CREATE_PREFILL_ADDER = 'sglang.srt.managers.scheduler.Scheduler._create_prefill_adder'
+SCHED_ON_IDLE = 'sglang.srt.managers.scheduler.Scheduler.on_idle'
+FORWARD_BATCH_INIT = 'sglang.srt.model_executor.forward_batch_info.ForwardBatch.init_new'
+MODEL_RUNNER_FORWARD = 'sglang.srt.model_executor.model_runner.ModelRunner.forward'
 MXFP8_LARGE_TILE, MXFP8_LARGE_ROWS = 4, 256   # SM120 CUTLASS MXFP8: tactic 4 = 128 x 128 x 128, no A/B swap
 _MADV_PAGEOUT = 21
 READ_AHEAD_FILES, READ_AHEAD_MAX = 2, 16 << 30
@@ -749,6 +755,171 @@ def _eagle_capture_cuda_graphs(original, self, *args, **kwargs):
     return ret
 
 
+
+
+def _arm_prefill_decode_interval(original, self, batch, *args, **kwargs):
+    """Scale --prefill-decode-interval proportionally to deterministic EXTEND token work.
+
+    Uses cross-rank identical token counts (never wall-clock timing) so small cached extends do not
+    lock out subsequent queued requests for a full chunk's worth of decode steps, while still
+    preserving a minimum decode step floor whenever decode requests are active.
+    """
+    if os.environ.get('XTIER_PROPORTIONAL_INTERLEAVE', '1') == '0':
+        return original(self, batch, *args, **kwargs)
+    if batch is None:
+        return original(self, batch, *args, **kwargs)
+    prefill_delayer = getattr(self, 'prefill_delayer', None)
+    if prefill_delayer is not None and getattr(prefill_delayer, 'coalesce', False):
+        return original(self, batch, *args, **kwargs)
+    interval = int(getattr(self, 'prefill_decode_interval', 0) or 0)
+    if interval <= 0:
+        return original(self, batch, *args, **kwargs)
+
+    prev_rem = int(getattr(self, '_prefill_decode_interval_remaining', 0) or 0)
+    req_sync = bool(getattr(self, 'require_mlp_sync', False))
+    fm = getattr(batch, 'forward_mode', None)
+    is_extend = (
+        bool(getattr(batch, 'is_extend_in_batch', False))
+        if req_sync
+        else bool(fm is not None and fm.is_extend())
+    )
+    ret = original(self, batch, *args, **kwargs)
+    cur_rem = int(getattr(self, '_prefill_decode_interval_remaining', 0) or 0)
+    if is_extend and cur_rem == interval:
+        global_toks = getattr(batch, 'global_num_tokens', None)
+        if req_sync and global_toks:
+            ext_tokens = max(int(x) for x in global_toks)
+        else:
+            ext_lens = getattr(batch, 'extend_lens', None)
+            ext_tokens = (
+                sum(int(x) for x in ext_lens)
+                if ext_lens
+                else int(getattr(batch, 'extend_num_tokens', 0) or 0)
+            )
+        ref_chunk = int(
+            getattr(self, 'chunked_prefill_size', 0)
+            or getattr(self, 'max_prefill_tokens', 0)
+            or 16384
+        )
+        from xtier import config as xtier_config
+        rb = getattr(self, 'running_batch', None)
+        has_decode = rb is not None and not rb.is_empty() and not getattr(rb, 'is_prefill_only', False)
+        cap = _concurrent_chunk_cap(self, rb) if has_decode else 0
+        eff_ref = int(math.isqrt(ref_chunk * cap)) if cap > 0 else ref_chunk
+        ratio = min(1.0, max(0, ext_tokens) / max(1, eff_ref))
+        if has_decode:
+            min_steps = max(1, int(os.environ.get('XTIER_INTERLEAVE_MIN_STEPS', '1')))
+            base_frac = min(1.0, max(0.0, float(os.environ.get('XTIER_INTERLEAVE_BASE_FRAC', '0.09'))))
+            if base_frac > 0.0 and ext_tokens > xtier_config.decode_max():
+                frac = min(1.0, base_frac + (1.0 - base_frac) * ratio)
+            else:
+                frac = ratio
+            scaled = max(min_steps, int(round(interval * frac)))
+        else:
+            scaled = int(round(interval * ratio))
+        self._prefill_decode_interval_remaining = max(prev_rem, min(interval, scaled))
+    return ret
+
+
+def _concurrent_chunk_cap(scheduler, running_batch) -> int:
+    """Compute aligned concurrent prefill chunk cap when decode is active; 0 means no narrowing."""
+    raw = os.environ.get('XTIER_CONCURRENT_CHUNK_SIZE', 'auto').strip().lower()
+    if raw in ('0', 'off', 'false', 'none', ''):
+        return 0
+    orig_chunk = getattr(scheduler, 'chunked_prefill_size', None)
+    if not isinstance(orig_chunk, int) or orig_chunk <= 0:
+        return 0
+    if getattr(scheduler, 'require_mlp_sync', False):
+        return 0
+    if getattr(scheduler, 'dynamic_chunk_sizer', None) is not None:
+        return 0
+    if running_batch is None or running_batch.is_empty() or getattr(running_batch, 'is_prefill_only', False):
+        return 0
+    if raw == 'auto':
+        if orig_chunk >= 49152:
+            raw_cap = 24576
+        elif orig_chunk > 24576:
+            raw_cap = 16384
+        else:
+            return 0
+    else:
+        try:
+            raw_cap = int(raw)
+        except ValueError:
+            return 0
+        if raw_cap <= 0:
+            return 0
+    ps = max(1, int(getattr(scheduler, 'page_size', 1) or 1))
+    ta = max(1, int(getattr(scheduler, 'truncation_align_size', 1) or 1))
+    align = math.lcm(ps, ta)
+    cap = ((raw_cap + align - 1) // align) * align
+    return cap if 0 < cap < orig_chunk else 0
+
+
+def _create_prefill_adder(original, self, *args, **kwargs):
+    """Temporarily cap chunked_prefill_size and max_prefill_tokens while active decode is in flight."""
+    running_batch = kwargs.get('running_batch')
+    if running_batch is None and args:
+        running_batch = args[0]
+    cap = _concurrent_chunk_cap(self, running_batch)
+    if not cap:
+        return original(self, *args, **kwargs)
+    orig_chunk = self.chunked_prefill_size
+    orig_max = getattr(self, 'max_prefill_tokens', None)
+    self.chunked_prefill_size = cap
+    if isinstance(orig_max, int) and orig_max > 0:
+        self.max_prefill_tokens = min(orig_max, cap)
+    try:
+        return original(self, *args, **kwargs)
+    finally:
+        self.chunked_prefill_size = orig_chunk
+        if orig_max is not None:
+            self.max_prefill_tokens = orig_max
+
+
+def _on_forward_batch_init(result, cls, batch, model_runner=None, *args, **kwargs):
+    """Track non-draft EXTEND chunk continuation universally across all models."""
+    if model_runner is not None and getattr(model_runner, 'is_draft_worker', False):
+        return result
+    from xtier.backend import prefill as _bp
+    fm = getattr(result, 'forward_mode', None)
+    is_ext = bool(fm is not None and fm.is_extend_without_speculative())
+    finals = getattr(result, 'extend_is_final_cpu', None) if is_ext else None
+    more = bool(is_ext and finals is not None and len(finals) > 0 and not all(finals))
+    _bp.set_extend_state(is_ext, more)
+    return result
+
+
+def _after_model_forward(result, runner, forward_batch=None, *args, **kwargs):
+    """Flush any pending multi-chunk prompt counts when an EXTEND final chunk completes."""
+    if getattr(runner, 'is_draft_worker', False):
+        return result
+    if forward_batch is None:
+        forward_batch = kwargs.get('forward_batch')
+    import torch
+    if torch.cuda.is_current_stream_capturing():
+        return result
+    fm = getattr(forward_batch, 'forward_mode', None)
+    if fm is not None and fm.is_extend_without_speculative():
+        from xtier.backend import prefill as _bp
+        if not _bp.more_chunks():
+            from xtier.cache import pool as cache_pool
+            if cache_pool.has_pending_prompt():
+                cache_pool.flush_pending_prompt()
+            _bp.set_extend_state(False, False)
+    return result
+
+
+def _on_scheduler_idle(result, self, *args, **kwargs):
+    """Mark expert pool idle and clear any orphaned pending prompt state when scheduler drains."""
+    if self.is_fully_idle():
+        from xtier.backend import prefill as _bp
+        from xtier.cache import pool as cache_pool
+        _bp.set_extend_state(False, False)
+        cache_pool.mark_idle()
+    return result
+
+
 def install_serving(registry, hook_type) -> list[str]:
     """Fixes of the process that serves the API."""
     import importlib.util
@@ -798,4 +969,15 @@ def install(registry, hook_type) -> list[str]:
             and os.environ.get('XTIER_DRAFT_PREWARM', '1') != '0'):
         registry.register(EAGLE_CAPTURE_GRAPHS, _eagle_capture_cuda_graphs, hook_type.AROUND)
         fixes.append('eagle-draft-prewarm')
+    if importlib.util.find_spec('sglang.srt.managers.scheduler') is not None:
+        registry.register(SCHED_ARM_INTERVAL, _arm_prefill_decode_interval, hook_type.AROUND)
+        registry.register(SCHED_CREATE_PREFILL_ADDER, _create_prefill_adder, hook_type.AROUND)
+        registry.register(SCHED_ON_IDLE, _on_scheduler_idle, hook_type.AFTER)
+        fixes.extend(('proportional-interleave', 'concurrent-chunk-cap', 'pool-idle-hook'))
+    if importlib.util.find_spec('sglang.srt.model_executor.forward_batch_info') is not None:
+        registry.register(FORWARD_BATCH_INIT, _on_forward_batch_init, hook_type.AFTER)
+        fixes.append('extend-chunk-state')
+    if importlib.util.find_spec('sglang.srt.model_executor.model_runner') is not None:
+        registry.register(MODEL_RUNNER_FORWARD, _after_model_forward, hook_type.AFTER)
+        fixes.append('extend-prompt-flush')
     return fixes

@@ -43,6 +43,14 @@
                              layer, or auto: its free memory less XTIER_GPU2_RESERVE_GIB=1.5. XTIER_GPU2_DEVICE (the
                              next one), _BALANCE=1, _ADAPT=1, _SWAPS=64, _MIN_USE=0.5, _MIN_GAIN=0.25; _SLOW=n (test
                              only: a slower GPU, the down kernel n more times per call)
+  XTIER_PROPORTIONAL_INTERLEAVE=1  scale --prefill-decode-interval proportionally to EXTEND token work (platform.py;
+                             XTIER_INTERLEAVE_MIN_STEPS=1 floor, XTIER_INTERLEAVE_BASE_FRAC=0.09 affine base when decode is active)
+  XTIER_CONCURRENT_CHUNK_SIZE=auto cap prefill chunk size and max_prefill_tokens while decode is active (platform.py;
+                             auto: 24576 for >=48K chunks, 16384 for >24K; 0/off disables; or explicit positive int)
+  XTIER_PREFILL_CPU_SHARE_MAX=8192 token ceiling for XTIER_PREFILL_CPU_SHARE=auto (or explicit cap when =1);
+                             XTIER_PREFILL_CPU_SHARE_STATIC=1 freezes cost adaptation (auto-frozen for TP > 1)
+  XTIER_CACHE_ELASTIC_PRIOR_MAX=8192 unseen-point conservative prior ceiling above _SMALL (cache/elastic.py)
+  XTIER_CACHE_PROMPT_MIN_TOKENS=512  minimum single-chunk EXTEND tokens to trigger prompt warm-up (cache/pool.py)
 Engine switches (XTIER_DYNAMIC, XTIER_DOWN_BF16, XTIER_SPIN_COUNT, ...) are read by the engine itself, see csrc/.
 """
 

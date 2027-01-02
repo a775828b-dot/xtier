@@ -69,19 +69,36 @@ def share_option(default, hint, off_when=()):
     """The CPU's share of a prefill (XTIER_PREFILL_CPU_SHARE, xtier/backend/prefill.py): while a long prompt is read,
     the CPU engine, idle then, computes a part of every prefill call that the GPU would otherwise upload and compute.
     Part of the packs. default and hint per model: what was measured there; off_when: more combinations without
-    effect (cold experts). A toggle switch on the page."""
+    effect (cold experts). Tri-state dropdown when default == 'auto', toggle switch otherwise."""
+    if default == 'auto':
+        return {'key': 'cpushare', 'label': 'CPU 分担 prefill', 'default': 'auto', 'switch': False,
+                'choices': [['auto', '自动（≤8K 分担 · >8K 纯 GPU）'], ['on', '开'], ['off', '关']],
+                'hint': hint, 'off_when': [{'packs': 'off'}, *off_when]}
     return {'key': 'cpushare', 'label': 'CPU 分担 prefill', 'default': default, 'switch': True,
             'choices': [['on', '开'], ['off', '关']], 'hint': hint, 'off_when': [{'packs': 'off'}, *off_when]}
 
 
 def share_env(o):
     """The environment of the share option (with the packs; options saved before it existed: off)."""
-    return {'XTIER_PREFILL_CPU_SHARE': '1'} if o['packs'] == 'on' and o.get('cpushare', 'off') == 'on' else {}
+    if o['packs'] != 'on':
+        return {}
+    mode = o.get('cpushare', 'off')
+    if mode == 'on':
+        return {'XTIER_PREFILL_CPU_SHARE': '1'}
+    if mode == 'auto':
+        return {'XTIER_PREFILL_CPU_SHARE': 'auto'}
+    return {}
 
 
 def share_tags(o):
     """Its part of the server's label."""
-    return ['CPU 分担 prefill'] if share_env(o) else []
+    env = share_env(o)
+    mode = env.get('XTIER_PREFILL_CPU_SHARE')
+    if mode == 'auto':
+        return ['CPU 自动分担 prefill']
+    if mode == '1':
+        return ['CPU 分担 prefill']
+    return []
 
 
 def interleave_option(choices, default, hint):

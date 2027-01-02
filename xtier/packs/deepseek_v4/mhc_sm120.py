@@ -13,6 +13,7 @@
 
 import logging
 import os
+import time
 
 import torch
 import triton
@@ -393,9 +394,80 @@ def _b12x_or_cutlass_hook(original, input, weight, *args, **kwargs):
     return original(input, weight, *args, **kwargs)
 
 
+
+def _prewarm_mhc_prefill(self, dtype: torch.dtype) -> None:
+    """Eagerly compile/device-load mHC prefill Triton kernels across small (<4096) and large (>=4096 bf16x3) regimes."""
+    if os.environ.get('XTIER_PREBUILD', '1') == '0':
+        return
+    try:
+        from sglang.srt.models import deepseek_v4_mhc as mhc
+
+        model = getattr(self, 'model', None)
+        layers = getattr(model, 'layers', None) if model is not None else None
+        start_layer = int(getattr(model, 'start_layer', 0) or 0) if model is not None else 0
+        if not layers or start_layer >= len(layers):
+            return
+        layer0 = layers[start_layer]
+        attn_hc = getattr(layer0, 'attn_hc', None)
+        post_norm = getattr(layer0, 'post_attention_layernorm', None)
+        if attn_hc is None or post_norm is None:
+            return
+        norm_w = post_norm.weight
+        dev = norm_w.device
+        h = int(norm_w.shape[0])
+        eps = float(post_norm.variance_epsilon)
+        t0 = time.perf_counter()
+        # 1. Small/medium regime (384 < M < 4096): upstream mhc.mix_stats + mhc_post_exact (div-16 & non-div-16)
+        for m_small in (512, 513):
+            res_s = torch.zeros((m_small, 4, h), dtype=dtype, device=dev)
+            y_s = torch.zeros((m_small, h), dtype=dtype, device=dev)
+            pre_s, post_s, comb_s = mhc.mix_stats(attn_hc, res_s)
+            mhc_post_exact(y_s, res_s, post_s, comb_s, inplace=True)
+            del res_s, y_s, pre_s, post_s, comb_s
+        # 2. Large regime (4096 <= M <= 65536): _mix_stats_hook (bf16x3) + fused post_combine_norm + mhc_post_exact
+        for m_warm in (4096, 4097):
+            res_w = torch.zeros((m_warm, 4, h), dtype=dtype, device=dev)
+            y_w = torch.zeros((m_warm, h), dtype=dtype, device=dev)
+            pre_w, post_w, comb_w = mhc.mix_stats(attn_hc, res_w)
+            if _inplace_enabled() and norm_w.dtype == torch.bfloat16 and h == 5120:
+                _, out_w = mhc_post_combine_norm_prefill_inplace(
+                    y_w, res_w, post_w, comb_w, pre_w, norm_w, eps
+                )
+                del out_w
+            mhc_post_exact(y_w, res_w, post_w, comb_w, inplace=True)
+            del res_w, y_w, pre_w, post_w, comb_w
+        # 3. Causal prefill metadata kernel across bs=1/2/4 (BS_P2=1,2,4) & div-16/non-div-16 token counts
+        try:
+            from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import expand_prefill_causally_triton
+            for rp_dt in (torch.int32, torch.int64):
+                for bs_w in (1, 2, 4):
+                    rp_w = torch.arange(bs_w, dtype=rp_dt, device=dev)
+                    sl_w = torch.full((bs_w,), 32, dtype=torch.int32, device=dev)
+                    el_w = torch.full((bs_w,), 4, dtype=torch.int32, device=dev)
+                    for nt_w in (16, 17):
+                        expand_prefill_causally_triton(
+                            req_pool_indices=rp_w, seq_lens=sl_w, extend_seq_lens=el_w,
+                            num_tokens=nt_w, padded_num_tokens=None,
+                        )
+                    del rp_w, sl_w, el_w
+        except Exception:
+            pass
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        logger.info(
+            'xtier: prewarmed mHC prefill Triton kernels (M=512,513,4096,4097) in %.2f s',
+            time.perf_counter() - t0,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('xtier: mHC prefill Triton prewarm skipped: %s', exc)
+
+
 def _autotune_prefill_cutlass_hook(original, self, num_tokens: int, *, dtype: torch.dtype) -> int:
     tuned = original(self, num_tokens, dtype=dtype)
-    if tuned or getattr(self.config, 'model_type', None) != 'deepseek_v41':
+    if getattr(self.config, 'model_type', None) != 'deepseek_v41':
+        return tuned
+    if tuned:
+        _prewarm_mhc_prefill(self, dtype)
         return tuned
     from flashinfer.autotuner import AutoTuner
     from flashinfer.fused_moe.utils import map_to_hybrid_bucket_uncapped
@@ -450,6 +522,7 @@ def _autotune_prefill_cutlass_hook(original, self, num_tokens: int, *, dtype: to
             at_globals['autotuner_initializer_rand_scaled'] = orig_init
     if seen:
         logger.info('xtier: FlashInfer CUTLASS prefill autotune: %d MXFP8 weight layouts at M=%d', len(seen), num_tokens)
+    _prewarm_mhc_prefill(self, dtype)
     return len(seen)
 
 def install(registry, hook_type):

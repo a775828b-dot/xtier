@@ -305,7 +305,7 @@ public:
     long bursts=0;
     std::atomic<long> prestash_calls{0},prestash_aborts{0};
     bool running=false,quit=false;
-    long windows=0,round_at=0,swaps=0,rounds=0;
+    long windows=0,idle_window=0,round_at=0,swaps=0,rounds=0;
     // Prompt warm-up (XTIER_CACHE_PROMPT, pool.py record_prompt): a prefill's route counts, scaled to warm_windows
     // decode windows' worth, blend into the counts (the old ones x warm_keep), and the next warm_rounds rounds run
     // at once (from the next decode window) with up to warm_budget swaps each: the decode that follows finds the
@@ -360,10 +360,16 @@ public:
             round_at=windows;lock.unlock();cv.notify_one();
         }
     }
+    void mark_idle() {
+        std::lock_guard<std::mutex> lock(mu);
+        idle_window=windows;
+    }
     // a prefill's route counts per pool layer (row l of `stride` floats), from a CUDA host function after their copy
     void prompt(const float *counts,int n_layers,int stride) {
         std::lock_guard<std::mutex> lock(mu);
         const double window=route_avg>0.?route_avg:36.;
+        const bool busy_decode=(windows>idle_window);
+        const float eff_keep=busy_decode?std::max(warm_keep,0.96f):warm_keep;
         bool any=false;
         for(int l=0;l<n_layers&&size_t(l)<layers.size();l++) {
             auto *L=layers[l].get();if(!L)continue;
@@ -373,16 +379,17 @@ public:
             if(total<=0.)continue;
             const float scale=float(warm_windows*window/total);
             for(int e=0;e<E;e++) {
-                float add=row[e]*scale;
-                L->usage[e]=L->usage[e]*warm_keep+add;
-                if(add>=2.f) {
+                float raw_add=row[e]*scale;
+                float add=busy_decode?(raw_add*0.25f):raw_add;
+                L->usage[e]=L->usage[e]*eff_keep+add;
+                if(raw_add>=2.f) {
                     L->doorkeeper[e]=1;
-                    L->sketch[e]=uint8_t(std::min(7,int(L->sketch[e])+2));
+                    if(!busy_decode)L->sketch[e]=uint8_t(std::min(7,int(L->sketch[e])+2));
                 }
             }
             any=true;
         }
-        if(any){warm_left.store(warm_rounds,std::memory_order_relaxed);prompts++;}
+        if(any){if(!busy_decode)warm_left.store(warm_rounds,std::memory_order_relaxed);prompts++;}
     }
     // ram: the RAM slot holding the expert (xtier_slot_pin; the expert itself without cold experts)
     void upload(PoolLayer &L,int ram,int slot,char *const *arena,cudaStream_t stream) {
@@ -1434,6 +1441,12 @@ int xtier_mailbox_pool_warm(float keep,float windows,int rounds,int budget) {
         if(!(keep>=0.f&&keep<=1.f)||!(windows>0.f)||rounds<0||budget<0)throw std::runtime_error("Invalid pool warm-up");
         auto &m=pool_manager();std::lock_guard<std::mutex> lock(m.mu);
         m.warm_keep=keep;m.warm_windows=windows;m.warm_rounds=rounds;m.warm_budget=budget;
+        return 0;
+    }catch(const std::exception&e){error=e.what();return -1;}
+}
+int xtier_mailbox_pool_mark_idle(void) {
+    try {
+        pool_manager().mark_idle();
         return 0;
     }catch(const std::exception&e){error=e.what();return -1;}
 }

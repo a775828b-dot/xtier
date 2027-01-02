@@ -103,3 +103,54 @@ def run() -> None:
         os.sched_setaffinity(0, mine)
         if jobs_set:
             os.environ.pop('MAX_JOBS', None)
+
+
+_prewarmed_geoms = set()
+
+
+def prewarm_triton(methods) -> int:
+    """Eagerly compile and device-load XTier prefill Triton kernels once per unique layer geometry."""
+    if os.environ.get('XTIER_PREBUILD', '1') == '0':
+        return 0
+    import logging
+    import torch
+    if not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+        return 0
+    log = logging.getLogger(__name__)
+    from xtier.backend import prefill as backend_prefill
+    from xtier.cache import pool as cache_pool
+    from xtier.cache import prefill as cache_prefill
+
+    t0 = time.perf_counter()
+    total = 0
+    for method in methods:
+        pre = getattr(method, 'prefill', None)
+        if pre is None:
+            continue
+        layer = getattr(method, '_layer', None)
+        top_k = int(getattr(layer, 'top_k', None) or 8)
+        rc = getattr(layer, 'moe_runner_config', None)
+        rsf = getattr(rc, 'routed_scaling_factor', None) if rc is not None else None
+        fuse = bool(getattr(layer, 'should_fuse_routed_scaling_factor_in_topk', False)) if layer is not None else False
+        out_scale = float(rsf) if (rsf is not None and rsf != 1.0 and not fuse) else 1.0
+        has_pool = getattr(method, 'pool', None) is not None
+        geom = (
+            pre.hidden, pre.inter, pre.experts, pre.chunk, top_k,
+            pre.mxfp4, pre.mxfp8, pre.swiglu_limit, pre.swiglu_alpha, pre.swiglu_beta,
+            pre.situ_gate_cap, pre.situ_up_cap, out_scale, has_pool,
+        )
+        if geom in _prewarmed_geoms:
+            continue
+        _prewarmed_geoms.add(geom)
+        try:
+            total += backend_prefill.prewarm_triton_kernels(pre, top_k, out_scale=out_scale)
+            if has_pool:
+                total += cache_prefill.prewarm_triton_kernels(pre, top_k)
+                total += cache_pool.prewarm_triton_kernels(method.pool)
+        except Exception as e:  # noqa: BLE001
+            log.warning('xtier: prefill Triton prewarm skipped for layer %s: %s',
+                        getattr(getattr(method, 'cfg', None), 'layer_id', '?'), e)
+    if total:
+        log.info('xtier: prewarmed %d prefill Triton kernel launch(es) in %.2f s',
+                 total, time.perf_counter() - t0)
+    return total

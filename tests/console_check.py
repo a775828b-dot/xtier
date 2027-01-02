@@ -183,8 +183,9 @@ assert env0['BATCH'] == '22528' and env0['XTIER_CACHE_SLOTS'] == '50'
 assert env['XTIER_CACHE_ELASTIC'] == '1' and env['XTIER_CACHE_ELASTIC_MAX_SLOTS'] == '68'
 assert 'XTIER_CACHE_ELASTIC' not in console.build('ds41', {**console.defaults('ds41'), 'packs': 'off'})[0]
 assert 'XTIER_COLD' not in env   # cold experts off by default
-# the CPU's share of a prefill (XTIER_PREFILL_CPU_SHARE): opt-in on 64K Layer-Major (pure GPU MXFP8 by default)
-assert 'XTIER_PREFILL_CPU_SHARE' not in env and 'CPU 分担' not in console.describe('ds41', ds)
+# the CPU's share of a prefill (XTIER_PREFILL_CPU_SHARE): band-gated auto (<=8K CPU share, >8K pure GPU) by default
+assert env['XTIER_PREFILL_CPU_SHARE'] == 'auto' and 'CPU 自动分担 prefill' in console.describe('ds41', ds)
+assert env['XTIER_GPU_PREFILL_MIN'] == '1536' and env['XTIER_HYBRID_PREFILL_MAX'] == '1536'
 ds_share_on = {**ds, 'cpushare': 'on'}
 assert console.build('ds41', ds_share_on)[0]['XTIER_PREFILL_CPU_SHARE'] == '1'
 assert console.describe('ds41', ds_share_on).count('CPU 分担 prefill') == 1
@@ -192,8 +193,9 @@ old = {key: value for key, value in ds.items() if key != 'cpushare'}
 for other in ({'cpushare': 'off'}, {'packs': 'off'}, {'cold': '30'}):
     assert 'XTIER_PREFILL_CPU_SHARE' not in console.build('ds41', {**ds_share_on, **other})[0], other
     assert 'CPU 分担' not in console.describe('ds41', {**ds_share_on, **other}), other
+    assert 'CPU 自动分担' not in console.describe('ds41', {**ds_share_on, **other}), other
 assert 'XTIER_PREFILL_CPU_SHARE' not in console.build('ds41', old)[0]
-assert console.validate('ds41', old)['cpushare'] == 'off'   # default off at 64K
+assert console.validate('ds41', old)['cpushare'] == 'auto'   # default auto at 64K
 # the KV pool of all requests together (KV_POOL, the run script's --max-total-tokens): 1M tokens on this card with
 # the packs, whatever the context of a request (the option's label says so); one context for the baseline
 assert env['KV_POOL'] == '1048576' and env['CONTEXT'] == '1048576'

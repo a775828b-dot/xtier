@@ -61,6 +61,8 @@
   "sglang.srt.layers.quantization.unquant.UnquantizedLinearMethod.apply": "d7888dccd72c18d8",
   "sglang.srt.layers.quantization.unquant.UnquantizedLinearMethod.apply_into": "c3e44fb22b78d945",
   "sglang.srt.layers.quantization.unquant.UnquantizedLinearMethod.apply_with_addend": "2600b23f67f8ff31",
+  "sglang.srt.managers.scheduler.Scheduler._arm_prefill_decode_interval": "6ca89dc57d537408",
+  "sglang.srt.managers.scheduler.Scheduler._create_prefill_adder": "2fc4f32e00fe821a",
   "sglang.srt.managers.scheduler.Scheduler.on_idle": "99f6939862a1d60a",
   "sglang.srt.managers.scheduler.run_scheduler_process": "79a960751329218f",
   "sglang.srt.managers.scheduler_components.batch_result_processor.SchedulerBatchResultProcessor.process_batch_result_decode": "26c5db4ab936bc7a",

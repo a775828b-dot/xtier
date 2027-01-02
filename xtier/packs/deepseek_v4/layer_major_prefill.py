@@ -59,7 +59,7 @@ def subchunk_size() -> int:
 
 
 def min_tokens() -> int:
-    return max(1024, int(os.environ.get('XTIER_DS_LAYER_MAJOR_MIN_TOKENS', '16384') or '16384'))
+    return max(1024, int(os.environ.get('XTIER_DS_LAYER_MAJOR_MIN_TOKENS', '12288') or '12288'))
 
 
 class _SubForwardBatch:
@@ -301,7 +301,7 @@ def _can_run(self, hidden_states, forward_batch, lora_scope) -> bool:
     from sglang.srt.runtime_context import get_forward, get_parallel
 
     parallel = get_parallel()
-    if parallel.attn_dp_size != 1 or parallel.attn_tp_size != 1 or parallel.tp_size != 1:
+    if parallel.attn_dp_size != 1 or parallel.attn_tp_size != parallel.tp_size:
         return False
     if get_forward().sp_active or is_cp_active(forward_batch) or is_in_breakable_cuda_graph():
         return False
@@ -478,6 +478,19 @@ def _forward_layers_hook(
                 # When XTier MXFP4 GPU prefill is active (share=0, non-MM), quantize + route + shared_experts
                 # directly on each S-token sub-chunk, eliminating the 640 MiB [T, H] ffn_in buffer and 96 MiB
                 # [T, E] router_logits spike (0-ULP bit-identical!).
+                from sglang.srt.distributed import tensor_model_parallel_all_reduce
+                from sglang.srt.layers.moe import post_experts_all_reduce
+                from sglang.srt.layers.moe.utils import (
+                    should_add_replicated_moe_output,
+                    should_skip_mlp_all_reduce,
+                )
+                from sglang.srt.runtime_context import get_parallel
+
+                tp_size = get_parallel().tp_size
+                skip_mlp_ar = tp_size <= 1 or should_skip_mlp_all_reduce()
+                needs_moe_ar = (not skip_mlp_ar) and (not bool(getattr(layer.mlp, 'reduce_results', False)))
+                shared_rep = bool(getattr(layer.mlp, '_shared_expert_tp1', False))
+
                 is_dsa_idx = getattr(layer.self_attn, 'indexer', None) is not None
                 has_shared = getattr(layer.mlp, 'shared_experts', None) is not None
                 experts_mod = getattr(layer.mlp, 'experts', None)
@@ -487,6 +500,7 @@ def _forward_layers_hook(
                     and hasattr(qm, 'can_apply_prequant')
                     and hasattr(layer.mlp, 'gate_and_topk')
                     and not forward_batch.contains_mm_inputs()
+                    and not (needs_moe_ar and shared_rep)
                     and qm.can_apply_prequant(experts_mod, t)
                 )
                 post_norm = layer.post_attention_layernorm
@@ -541,8 +555,13 @@ def _forward_layers_hook(
                         x_quant=None,
                         defer_all_reduce=True,
                     )
-                    if isinstance(y_attn, mhc.AttnOutput):
+                    was_attn_out = isinstance(y_attn, mhc.AttnOutput)
+                    if was_attn_out:
                         y_attn = y_attn.partial
+                    if (not skip_mlp_ar) and (
+                        was_attn_out or not bool(getattr(layer.self_attn.wo_b, 'reduce_results', True))
+                    ):
+                        y_attn = tensor_model_parallel_all_reduce(y_attn)
                     del x_attn
                     out_c = ffn_sub[: e - s] if use_prequant_direct else ffn_in[s:e]
                     if use_inplace_fuse:
@@ -600,6 +619,8 @@ def _forward_layers_hook(
                     qm.apply_prequant(
                         experts_mod, xq_all, xsf_all, moe_out, topk_ids, topk_weights, add_to_out=has_shared
                     )
+                    if needs_moe_ar:
+                        moe_out = post_experts_all_reduce(moe_out)
                     if prof:
                         ev_pairs.append(('moe', e0, _ev()))
                 else:
@@ -614,15 +635,29 @@ def _forward_layers_hook(
                     )
                     if prof:
                         ev_pairs.append(('moe', e0, _ev()))
-                    if has_shared:
-                        e0 = _ev() if prof else None
-                        for s in range(0, t, sub_size):
-                            e = min(t, s + sub_size)
-                            sh_c = layer.mlp._forward_shared_experts(ffn_in[s:e], None)
-                            moe_out[s:e].add_(sh_c)
-                            del sh_c
-                        if prof:
-                            ev_pairs.append(('shared', e0, _ev()))
+                    if needs_moe_ar and shared_rep:
+                        moe_out = post_experts_all_reduce(moe_out)
+                        if has_shared and should_add_replicated_moe_output():
+                            e0 = _ev() if prof else None
+                            for s in range(0, t, sub_size):
+                                e = min(t, s + sub_size)
+                                sh_c = layer.mlp._forward_shared_experts(ffn_in[s:e], None)
+                                moe_out[s:e].add_(sh_c)
+                                del sh_c
+                            if prof:
+                                ev_pairs.append(('shared', e0, _ev()))
+                    else:
+                        if has_shared:
+                            e0 = _ev() if prof else None
+                            for s in range(0, t, sub_size):
+                                e = min(t, s + sub_size)
+                                sh_c = layer.mlp._forward_shared_experts(ffn_in[s:e], None)
+                                moe_out[s:e].add_(sh_c)
+                                del sh_c
+                            if prof:
+                                ev_pairs.append(('shared', e0, _ev()))
+                        if needs_moe_ar:
+                            moe_out = post_experts_all_reduce(moe_out)
                     del ffn_in
 
                 # 3c. Sub-chunked in-place FFN mHC post -> residual & next layer's pre [T, 4].

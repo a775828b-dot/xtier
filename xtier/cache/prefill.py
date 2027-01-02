@@ -261,3 +261,68 @@ def hybrid_prefill(pool, plan, x, ids, weights, cpu_batch=1024):
         ev.record(torch.cuda.current_stream(x.device))
         _hybrid_host[(H, k)]['ev'] = ev
         return res
+
+
+def prewarm_triton_kernels(prefill_obj, top_k: int) -> int:
+    """Eagerly compile and device-load cache tile prefill Triton kernels (bm=32 & bm=64) before serving."""
+    H, I = prefill_obj.hidden, prefill_obj.inter
+    k = max(1, int(top_k))
+    mx, mxfp8 = prefill_obj.mxfp4, prefill_obj.mxfp8
+    wdiv = 1 if mxfp8 else 2
+    g = 32 if (mx or mxfp8) else 16
+    bkh = min(_tile_k(H), 128) if mxfp8 else _tile_k(H)
+    bki = min(_tile_k(I), 128) if mxfp8 else _tile_k(I)
+    dev = torch.device('cuda')
+    m = 4
+    x_d = torch.zeros((m, H), dtype=torch.bfloat16, device=dev)
+    ord_d = torch.zeros(m * k, dtype=torch.int32, device=dev)
+    te_d = torch.zeros(1, dtype=torch.int32, device=dev)
+    ts_d = torch.zeros(1, dtype=torch.int32, device=dev)
+    t0_d = torch.zeros(1, dtype=torch.int32, device=dev)
+    t1_d = torch.ones(1, dtype=torch.int32, device=dev)
+    q13_d = torch.zeros((1, 2 * I, H // wdiv), dtype=torch.uint8, device=dev)
+    s13_d = torch.zeros((1, 2 * I, H // g), dtype=torch.uint8, device=dev)
+    q2_d = torch.zeros((1, H, I // wdiv), dtype=torch.uint8, device=dev)
+    s2_d = torch.zeros((1, H, I // g), dtype=torch.uint8, device=dev)
+    g13_d = torch.ones((1, 2), dtype=torch.float32, device=dev)
+    g2_d = torch.ones((1,), dtype=torch.float32, device=dev)
+    mid_d = torch.zeros((m * k, I), dtype=torch.bfloat16, device=dev)
+    rt_d = torch.zeros((m * k, H), dtype=torch.float32, device=dev)
+    w_d = torch.zeros((m, k), dtype=torch.float32, device=dev)
+    out_d = torch.zeros((m, H), dtype=torch.float32, device=dev)
+
+    # Cover both bm=32 (small) and bm=64 (large) launch configs used by resident_prefill and hybrid_prefill
+    configs = {(32, 64, 8, 2, 64, 4, 2), (64, 32, 4, 3, 128, 8, 2)}
+    fixed_bm = _env_int('XTIER_CACHE_PREFILL_TILE_M', 0)
+    for bm in ({32, 64} | ({fixed_bm} if fixed_bm > 0 else set())):
+        small = bm == 32
+        configs.add((
+            bm,
+            _env_int('XTIER_CACHE_PREFILL_GATE_BN', 64 if small else 32),
+            _env_int('XTIER_CACHE_PREFILL_GATE_WARPS', 8 if small else 4),
+            _env_int('XTIER_CACHE_PREFILL_GATE_STAGES', 2 if small else 3),
+            _env_int('XTIER_CACHE_PREFILL_DOWN_BN', 64 if small else 128),
+            _env_int('XTIER_CACHE_PREFILL_DOWN_WARPS', 4 if small else 8),
+            _env_int('XTIER_CACHE_PREFILL_DOWN_STAGES', 2),
+        ))
+    launches = 0
+    for bm, gbn, gw, gs, dbn, dw, ds in sorted(configs):
+        if I % gbn == 0 and H % dbn == 0:
+            _gate_up_tiles[(1, I // gbn)](
+                x_d, ord_d, te_d, ts_d, t0_d, t1_d, q13_d, s13_d, g13_d, mid_d,
+                k, H, I, prefill_obj.swiglu_limit, bm, gbn, bkh, MX=mx,
+                ALPHA=prefill_obj.swiglu_alpha, BETA=prefill_obj.swiglu_beta,
+                MXFP8=mxfp8, GATE_CAP=prefill_obj.situ_gate_cap, UP_CAP=prefill_obj.situ_up_cap,
+                num_warps=gw, num_stages=gs,
+            )
+            _down_tiles[(1, H // dbn)](
+                mid_d, ord_d, te_d, ts_d, t0_d, t1_d, q2_d, s2_d, g2_d, rt_d,
+                H, I, bm, dbn, bki, MX=mx, MXFP8=mxfp8, num_warps=dw, num_stages=ds,
+            )
+            launches += 2
+    out_bf16 = torch.zeros((m, H), dtype=torch.bfloat16, device=dev)
+    _reduce[(m, triton.cdiv(H, 256))](rt_d, w_d, out_d, k, 256, H)
+    _reduce[(m, triton.cdiv(H, 256))](rt_d, w_d, out_bf16, k, 256, H)
+    launches += 2
+    torch.cuda.current_stream().synchronize()
+    return launches

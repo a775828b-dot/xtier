@@ -42,6 +42,7 @@ int xtier_mailbox_pool_start(int every, int budget, float decay, float min_gain)
 // policy on the stream; pool_warm sets how they blend in and what they may swap.
 int xtier_mailbox_pool_prompt(void *stream, const float *host, int layers, int stride);
 int xtier_mailbox_pool_warm(float keep, float windows, int rounds, int budget);
+int xtier_mailbox_pool_mark_idle(void);
 // Elastic slots (cache/elastic.py): pause (no new rounds); quiesce until 0 (1: a round still runs, 2: copies in flight; the
 // caller runs a commit kernel on its stream, synchronizes and asks again); shrink to `extra` slots over each layer's base;
 // resume. grow raises the usable count over mapped granules; active: the extra slots now.

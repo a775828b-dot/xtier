@@ -170,9 +170,11 @@ class Governor:
         self.ctx_mib_per_k = _env('XTIER_CACHE_ELASTIC_CTX_MIB_PER_K', 12.0)
         self.buffer_min = max(0.0, _env('XTIER_CACHE_ELASTIC_BUFFER_MIN_GIB', 0.8)) * GIB
         self.debug = os.environ.get('XTIER_CACHE_ELASTIC_DEBUG', '0') == '1'
-        self.recent = []                # the needs of the last small allocating forwards
+        self.recent = []                # measured needs of the last small non-draft allocating forwards
+        self.recent_pred = []           # predicted demands of the last small non-draft allocating forwards
         hm0 = max(config.hybrid_prefill_max(), config.gpu_prefill_min())
-        self.small = int(_env('XTIER_CACHE_ELASTIC_SMALL', max(1024, hm0) if hm0 > 0 else 1024))
+        self.small = int(_env('XTIER_CACHE_ELASTIC_SMALL', max(4096, hm0)))
+        self.prior_max = int(_env('XTIER_CACHE_ELASTIC_PRIOR_MAX', 8192))
         self.released = self.added = 0
         self.last_log = 0.0
 
@@ -208,10 +210,13 @@ class Governor:
                 if best is None or cand < best:
                     best = cand
         if best is None:
-            # Cold-start conservative prior for small prompts (<= small) so initial short turns never dump all slots.
-            # Unseen large prefills (> small) still return None and release all extra slots conservatively.
+            # Cold-start conservative prior up to prior_max (default 8192) so small/medium prefills avoid
+            # dumping all extra slots; unseen large prefills (> prior_max) still return None -> release(0).
             if tokens <= self.small:
                 tok_slope = 0.25 * GIB if draft else 0.6 * GIB
+                best = staging_floor + (tokens / 1024.0) * tok_slope + ctx * ctx_rate
+            elif tokens <= self.prior_max:
+                tok_slope = 0.35 * GIB if draft else 0.90 * GIB
                 best = staging_floor + (tokens / 1024.0) * tok_slope + ctx * ctx_rate
             else:
                 return None
@@ -225,7 +230,7 @@ class Governor:
     def learn(self, tokens, draft, need, ctx):
         """A forward's need, at its size and context rounded down to eighths of an octave (the largest need seen there;
         rounding down keeps every bound valid)."""
-        if tokens <= self.small:
+        if not draft and tokens <= self.small:
             self.recent = (self.recent + [need])[-32:]
         if self.debug:
             logger.info('xtier elastic cache: learnt %.2f GiB for %d tokens%s at %s', need / GIB, tokens,
@@ -354,14 +359,21 @@ class Governor:
                 return
 
     def buffer(self):
-        """Room kept free for the usual small prefill when slots are added: at least `buffer_min`, or the 75th
-        percentile of the recent needs of forwards up to `small` tokens (whichever is larger)."""
+        """Room kept free for the usual small prefill when slots are added: at least `buffer_min`, the 75th
+        percentile of recent measured needs (with margin), and the 75th percentile of recent predicted demands for
+        small non-draft forwards (preventing grow/release oscillation on long-context incremental turns)."""
         bmin = getattr(self, 'buffer_min', 0.8 * GIB)
-        if not self.recent:
-            return bmin
-        if len(self.recent) < 4:
-            return max(bmin, max(self.recent) * self.margin)
-        return max(bmin, sorted(self.recent)[int(0.75 * (len(self.recent) - 1))] * self.margin)
+        obs = 0.0
+        if self.recent:
+            if len(self.recent) < 4:
+                obs = max(self.recent) * self.margin
+            else:
+                obs = sorted(self.recent)[int(0.75 * (len(self.recent) - 1))] * self.margin
+        pred = 0.0
+        rp = getattr(self, 'recent_pred', None)
+        if rp:
+            pred = sorted(rp)[int(0.75 * (len(rp) - 1))]
+        return max(bmin, obs, pred)
 
     def fit(self, room):
         """The most extra slots, from the current count up, whose memory fits in `room` bytes."""
@@ -430,10 +442,12 @@ class Governor:
         if not draft:
             self.chunking = full
         self._stop_growth()   # before the free memory is read
+        need = self.predict(tokens, draft, ctx) if (self.extra > 0 or (not draft and 0 < tokens <= self.small)) else None
+        if not draft and 0 < tokens <= self.small and need is not None:
+            self.recent_pred = (self.recent_pred + [need])[-32:]
         if self.extra > 0:
             what = (f'a forward of {tokens} tokens{" (draft)" if draft else ""} at '
                     f'{"an unknown context" if ctx is None else f"a {ctx}-token context"}')
-            need = self.predict(tokens, draft, ctx)
             if self.debug:
                 logger.info('xtier elastic cache: %s predicts %s, %.1f GiB free, +%d extra', what,
                             'nothing' if need is None else f'{need / GIB:.2f} GiB', self.free_bytes() / GIB, self.extra)
@@ -551,7 +565,9 @@ def _forward(original, runner, forward_batch, *args, **kwargs):
     tokens = int(ids.shape[0]) if ids is not None and ids.dim() > 0 else 0
     draft = bool(getattr(runner, 'is_draft_worker', False))
     ctx = _context(forward_batch)
-    _guarded(g, g.before_alloc, tokens, draft, ctx, _fills_chunk(runner, tokens))
+    finals = getattr(forward_batch, 'extend_is_final_cpu', None)
+    more = bool(finals is not None and len(finals) > 0 and not all(finals))
+    _guarded(g, g.before_alloc, tokens, draft, ctx, more or _fills_chunk(runner, tokens))
     torch.cuda.reset_peak_memory_stats()
     before, held = torch.cuda.memory_allocated(), torch.cuda.memory_reserved()
     retry = False

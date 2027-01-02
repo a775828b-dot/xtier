@@ -910,28 +910,64 @@ def maybe_start():
                 'min gain %s', every, budget, decay, gain)
 
 
+def _flush_prompt(p):
+    p['host'].copy_(p['counts'], non_blocking=True)
+    lib = p['lib']
+    if lib.xtier_mailbox_pool_prompt(C.c_void_p(torch.cuda.current_stream().cuda_stream),
+                                     C.c_void_p(p['host'].data_ptr()), p['rows'], p['stride']) < 0:
+        raise RuntimeError(lib.xtier_mailbox_error().decode())
+    p['counts'].zero_()
+    p['pending'] = False
+
+
+def has_pending_prompt() -> bool:
+    p = _glob.get('prompt')
+    return bool(p is not None and p.get('pending'))
+
+
+def flush_pending_prompt() -> bool:
+    p = _glob.get('prompt')
+    if p is None or not p.get('pending'):
+        return False
+    _flush_prompt(p)
+    return True
+
+
+def mark_idle() -> None:
+    """Notify adaptive residency policy that scheduler is idle and clear any orphaned pending prompt counts."""
+    a = _glob.get('adapt')
+    if a:
+        lib = a[0]
+        fn = lib.xtier_mailbox_pool_mark_idle
+        if hasattr(fn, 'argtypes'):
+            fn.argtypes, fn.restype = [], C.c_int
+        fn()
+    p = _glob.get('prompt')
+    if p is not None and p.get('pending'):
+        p['counts'].zero_()
+        p['pending'] = False
+
+
 def record_prompt(pool, ids):
-    """Prefill of a partly cached layer (XTIER_CACHE_PROMPT=1): count its routes on the GPU (int32 [m, k] on the
-    current stream; -1 lands in a spare column). The last partly cached layer of a forward hands the counts to the
-    policy through pinned memory and a host function on the stream (no synchronization) and clears them; with
-    DeepSeek V4's decoder replay the layers past 20 run on a prompt's last chunk only, so a long prompt hands over
-    once, with every chunk's counts of the earlier layers."""
+    """Prefill of a partly cached layer (XTIER_CACHE_PROMPT=1): accumulate routes across chunks and flush on tail."""
     p = _glob.get('prompt')
     if p is None or pool.index is None:
         return
+    from xtier.backend import prefill as _bp
+    more = _bp.more_chunks()
+    if not more and not p.get('pending'):
+        min_tokens = int(os.environ.get('XTIER_CACHE_PROMPT_MIN_TOKENS', '512'))
+        if ids.shape[0] < min_tokens:
+            return
     flat = ids.reshape(-1)
     n = flat.numel()
     if p['ones'] is None or p['ones'].numel() < n:
         p['ones'] = torch.ones(max(n, 1 << 17), dtype=torch.float32, device=ids.device)
     row = p['counts'][pool.index]
     row.index_add_(0, torch.where(flat >= 0, flat, p['stride'] - 1), p['ones'][:n])
-    if pool.index == p['rows'] - 1:
-        p['host'].copy_(p['counts'], non_blocking=True)
-        lib = p['lib']
-        if lib.xtier_mailbox_pool_prompt(C.c_void_p(torch.cuda.current_stream().cuda_stream),
-                                         C.c_void_p(p['host'].data_ptr()), p['rows'], p['stride']) < 0:
-            raise RuntimeError(lib.xtier_mailbox_error().decode())
-        p['counts'].zero_()
+    p['pending'] = True
+    if not more and pool.index == p['rows'] - 1:
+        _flush_prompt(p)
 
 
 def fill_all():
@@ -987,7 +1023,7 @@ def fill_all():
                 raise RuntimeError(lib.xtier_mailbox_error().decode())
             rows, stride = max(p.index for p in partial) + 1, max(p.E for p in partial) + 1
             dev = partial[0].arena[0].device
-            _glob['prompt'] = dict(lib=lib, rows=rows, stride=stride, ones=None,
+            _glob['prompt'] = dict(lib=lib, rows=rows, stride=stride, ones=None, pending=False,
                                    counts=torch.zeros((rows, stride), dtype=torch.float32, device=dev),
                                    host=torch.zeros((rows, stride), dtype=torch.float32, pin_memory=True))
             logger.info('xtier cache: prompt warm-up on: a prompt\'s routes as %s decode windows (old counts x %s), '
@@ -999,3 +1035,90 @@ def fill_all():
     logger.info('xtier cache: %d layers (%d with every expert: %s), %.1f GiB, %d experts loaded from %s in %.1f s',
                 len(todo), len(full), full, gib, n, os.environ.get('XTIER_CACHE_PROFILE') or '(no profile)',
                 time.time() - t0)
+
+
+def prewarm_triton_kernels(pool) -> int:
+    """Eagerly compile and device-load decode hot-cache Triton kernels before elastic slots grow."""
+    if pool is None or not getattr(pool, 'arena', None) or pool.active <= 0:
+        return 0
+    if pool.globals is None:
+        pool.globals = pool.prefill._globals()
+    g13, g2 = pool.globals
+    H, I, cfg, dbn, sc = pool.H, pool.I, CONFIG, pool.dbn, pool.scratch
+    dev = pool.arena[0].device
+    max_m_try = min(32, MAX_M)
+    x_d = torch.zeros((max_m_try, H), dtype=torch.bfloat16, device=dev)
+    xb = Pointer(x_d.data_ptr(), torch.bfloat16)
+    sc['slot_list'][:1].zero_()
+    sc['slot_exp'][:1].zero_()
+    sc['tok_mask'][:1].fill_(1)
+    launches = 0
+    small_ms = [m for m in (1, 8, 16) if m <= MAX_M]
+    large_ms = [m for m in (24, 32) if 16 < m <= MAX_M]
+    for m in small_ms:
+        _gate_up[(1, I // cfg['gbn'])](
+            xb, sc['slot_list'], sc['slot_exp'], pool.arena[0], pool.arena[2], g13,
+            sc['mid'], m, H, I, pool.limit, MAX_M, cfg['gbn'], pool.bk_h,
+            MX=pool.prefill.mxfp4, ALPHA=pool.alpha, BETA=pool.beta,
+            TOK_MASK=sc['tok_mask'], MXFP8=pool.mxfp8,
+            GATE_CAP=pool.situ_gate_cap, UP_CAP=pool.situ_up_cap,
+            num_warps=cfg['gw'], num_stages=cfg['gs'],
+        )
+        _down[(1, H // dbn)](
+            sc['mid'], sc['slot_list'], sc['slot_exp'], pool.arena[1], pool.arena[3], g2,
+            sc['part'], m, H, I, MAX_M, dbn, pool.bk_i,
+            MX=pool.prefill.mxfp4, TOK_MASK=sc['tok_mask'], MXFP8=pool.mxfp8,
+            num_warps=cfg['dw'], num_stages=cfg['ds'],
+        )
+        launches += 2
+    for m in large_ms:
+        _gate_up_2x16[(1, I // cfg['gbn'])](
+            xb, sc['slot_list'], sc['slot_exp'], sc['tok_mask'],
+            pool.arena[0], pool.arena[2], g13,
+            sc['mid'], m, H, I, pool.limit, MAX_M, cfg['gbn'], pool.bk_h,
+            MX=pool.prefill.mxfp4, ALPHA=pool.alpha, BETA=pool.beta,
+            MXFP8=pool.mxfp8, GATE_CAP=pool.situ_gate_cap, UP_CAP=pool.situ_up_cap,
+            num_warps=cfg['gw'], num_stages=cfg['gs'],
+        )
+        _down_2x16[(1, H // dbn)](
+            sc['mid'], sc['slot_list'], sc['slot_exp'], sc['tok_mask'],
+            pool.arena[1], pool.arena[3], g2,
+            sc['part'], m, H, I, MAX_M, dbn, pool.bk_i,
+            MX=pool.prefill.mxfp4, MXFP8=pool.mxfp8,
+            num_warps=cfg['dw'], num_stages=cfg['ds'],
+        )
+        launches += 2
+    if pool.miss is not None:
+        stage = pool.miss['stage']
+        for m in small_ms:
+            _gate_up[(1, I // cfg['gbn'])](
+                xb, sc['slot_list'], sc['slot_exp'], stage[0], stage[2], g13,
+                sc['mid'], m, H, I, pool.limit, MAX_M, cfg['gbn'], pool.bk_h,
+                MX=pool.prefill.mxfp4, ALPHA=pool.alpha, BETA=pool.beta, STAGED=True,
+                MXFP8=pool.mxfp8, GATE_CAP=pool.situ_gate_cap, UP_CAP=pool.situ_up_cap,
+                num_warps=cfg['gw'], num_stages=cfg['gs'],
+            )
+            _down[(1, H // dbn)](
+                sc['mid'], sc['slot_list'], sc['slot_exp'], stage[1], stage[3], g2,
+                sc['part'], m, H, I, MAX_M, dbn, pool.bk_i,
+                MX=pool.prefill.mxfp4, STAGED=True, MXFP8=pool.mxfp8,
+                num_warps=cfg['dw'], num_stages=cfg['ds'],
+            )
+            launches += 2
+        for m in large_ms:
+            _gate_up_2x16[(1, I // cfg['gbn'])](
+                xb, sc['slot_list'], sc['slot_exp'], sc['tok_mask'], stage[0], stage[2], g13,
+                sc['mid'], m, H, I, pool.limit, MAX_M, cfg['gbn'], pool.bk_h,
+                MX=pool.prefill.mxfp4, ALPHA=pool.alpha, BETA=pool.beta, STAGED=True,
+                MXFP8=pool.mxfp8, GATE_CAP=pool.situ_gate_cap, UP_CAP=pool.situ_up_cap,
+                num_warps=cfg['gw'], num_stages=cfg['gs'],
+            )
+            _down_2x16[(1, H // dbn)](
+                sc['mid'], sc['slot_list'], sc['slot_exp'], sc['tok_mask'], stage[1], stage[3], g2,
+                sc['part'], m, H, I, MAX_M, dbn, pool.bk_i,
+                MX=pool.prefill.mxfp4, STAGED=True, MXFP8=pool.mxfp8,
+                num_warps=cfg['dw'], num_stages=cfg['ds'],
+            )
+            launches += 2
+    torch.cuda.current_stream(dev).synchronize()
+    return launches

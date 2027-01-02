@@ -501,6 +501,7 @@ _share_seen = dict(calls=0, chunks=0, skipped=0, cpu_chunks=0, routes=0, cpu_rou
 logger = logging.getLogger(__name__)
 _first_plan = None
 _more_chunks = [False]
+_in_extend = [False]
 _last_plan = None
 _moe_prequant_want = [None]
 _moe_prequant_slot = [None]
@@ -509,6 +510,19 @@ _deferred_gpu_learn = []
 
 def set_more_chunks(flag: bool) -> None:
     _more_chunks[0] = bool(flag)
+
+
+def more_chunks() -> bool:
+    return _more_chunks[0]
+
+
+def set_extend_state(in_ext: bool, more: bool) -> None:
+    _in_extend[0] = bool(in_ext)
+    _more_chunks[0] = bool(more)
+
+
+def in_extend() -> bool:
+    return _in_extend[0]
 _unpack_stream = None  # XTIER_PREFILL_OVERLAP: FP4->BF16 unpack stream
 _unpacked2 = None      # XTIER_PREFILL_OVERLAP: two alternating BF16 weight buffers
 
@@ -978,25 +992,26 @@ def _shard_layout(H, I, nodes=4, group=16, wdiv=2):
             (2, I, IN, 2 * I, H // group), (1, 0, HN, H, I // wdiv), (3, 0, HN, H, I // group)]
 
 
-def cpu_share():
-    """XTIER_PREFILL_CPU_SHARE=1 (off by default; the FP4 prefill path, _run_fp4): a prefill call uploads only the expert
-    chunks that pay and the CPU engine, idle during a prefill, computes the others at the same time. A chunk's upload
-    costs the same whether one token or five thousand route into it (DeepSeek V4.1: 8 experts, 150 MB, about 2.9 ms on
-    PCIe 5.0 x16), and a 22K-token call spreads unevenly: a fifth of the experts get no token, half of them 2% of the
-    routes (2026-11-10, recorded prefill routes). Chunks without a token are not uploaded; the chunks with the fewest
-    tokens go to the CPU until its predicted time reaches the GPU's (XTIER_PREFILL_CPU_SHARE_TARGET x it, default 1), both
-    from costs measured call by call. The CPU's experts take BF16 activations where the GPU's take MXFP8: the output
-    is not bitwise the GPU-only one. Not on layers with cold experts.
+def cpu_share(m: int | None = None) -> bool:
+    """XTIER_PREFILL_CPU_SHARE=0|1|auto: band-gated CPU co-execution for GPU prefill chunks.
 
-    Measured on DeepSeek V4.1 (2026-11-11, docs/reports/2026-11-11-prefill-chunk.md): cold prefill +7-10% at 22K-token
-    prefill chunks (4 in 10 expert chunks not uploaded, 6% of the routes on the CPU), +3% at 48K-token chunks, nothing
-    at 64K. The CPU computes a route about 15 times slower than the GPU, so the gain is the uploads left out, and a
-    larger chunk routes more tokens to every expert: less is left for the CPU. The console's DeepSeek card sets it.
-
-    Only this path has it. On NVFP4 layers (GLM-5.3, Qwen3.8) the uploads overlap the GEMMs and cost no time: splitting
-    their large prefill calls by experts between the GPU and the CPU engine was measured slower (the cold prefill of a
-    128K prompt -33% on GLM-5.3, -6..11% on Qwen3.8) and was not merged."""
-    return os.environ.get('XTIER_PREFILL_CPU_SHARE', '0') == '1'
+    '1' enables CPU sharing (optionally capped at XTIER_PREFILL_CPU_SHARE_MAX when set to a positive int).
+    'auto' enables CPU sharing only for small/medium prefills (m <= XTIER_PREFILL_CPU_SHARE_MAX, default 8192).
+    """
+    raw = os.environ.get('XTIER_PREFILL_CPU_SHARE', '0').strip().lower()
+    if raw in ('', '0', 'off', 'false'):
+        return False
+    max_raw = os.environ.get('XTIER_PREFILL_CPU_SHARE_MAX', '').strip()
+    if raw == 'auto':
+        max_m = int(max_raw) if max_raw else 8192
+        return True if m is None else (m <= max_m)
+    if raw in ('1', 'on', 'true'):
+        if max_raw:
+            max_m = int(max_raw)
+            if max_m > 0 and m is not None and m > max_m:
+                return False
+        return True
+    return False
 
 
 def _share_buffers(H, k, n):
@@ -1040,6 +1055,7 @@ def _share_buffers(H, k, n):
             w=slab[off_w:off_w + cap * k * 4].view(torch.float32).view(cap, k),
             out=slab[off_out:off_out + cap * H * 4].view(torch.float32).view(cap, H))
     return b
+
 
 
 class Prefill:
@@ -1926,15 +1942,22 @@ class Prefill:
         worker = _share_worker.launch(work)
         return worker, rows, n, buf, result
 
+    def _share_cost_static(self) -> bool:
+        if os.environ.get('XTIER_PREFILL_CPU_SHARE_STATIC', '0') == '1':
+            return True
+        pool = getattr(self.native, 'pool', None) if self.native is not None else None
+        return int(getattr(pool, 'tp_size', 1) or 1) > 1
+
     def _share_learn_gpu(self, tokens, skip, waits, gpu_s):
         cost = _share_cost[(self.hidden, self.inter, self.chunk)]
-        if waits >= 4:   # the upload time of a chunk, within a factor of four of the link's
-            up = min(max(gpu_s * 1e3 / waits, 0.25 * cost['up0']), 4 * cost['up0'])
-            cost['up_ms'] = 0.8 * cost['up_ms'] + 0.2 * up
-        gpu_routes = sum(int(tokens[j]) for j in range(len(tokens)) if j not in skip)
-        if gpu_routes >= 4096 and gpu_s > 0:
-            g_per = gpu_s * 1e6 / gpu_routes
-            cost['gpu_us'] = 0.8 * cost['gpu_us'] + 0.2 * min(max(g_per, 0.15), 1.0)
+        if not self._share_cost_static():
+            if waits >= 4:   # the upload time of a chunk, within a factor of four of the link's
+                up = min(max(gpu_s * 1e3 / waits, 0.25 * cost['up0']), 4 * cost['up0'])
+                cost['up_ms'] = 0.8 * cost['up_ms'] + 0.2 * up
+            gpu_routes = sum(int(tokens[j]) for j in range(len(tokens)) if j not in skip)
+            if gpu_routes >= 4096 and gpu_s > 0:
+                g_per = gpu_s * 1e6 / gpu_routes
+                cost['gpu_us'] = 0.8 * cost['gpu_us'] + 0.2 * min(max(g_per, 0.15), 1.0)
         s = _share_seen
         s['gpu_s'] += gpu_s
         if time.monotonic() - s['logged'] > 30 and s['calls'] >= 20:
@@ -1951,7 +1974,7 @@ class Prefill:
         line now and then."""
         cost = _share_cost[(self.hidden, self.inter, self.chunk)]
         cpu_routes = sum(int(tokens[j]) for j in mine)
-        if mine and cpu_routes >= 64 and 's' in result:
+        if not self._share_cost_static() and mine and cpu_routes >= 64 and 's' in result:
             per = result['s'] * 1e6 / cpu_routes
             cost['cpu_us'] = 0.8 * cost['cpu_us'] + 0.2 * min(max(per, 0.25 * cost['cpu_us']), 4 * cost['cpu_us'])
         s = _share_seen
@@ -2140,12 +2163,6 @@ class Prefill:
                         else:
                             issue_cross(slot)
 
-                # Start pure-DMA weight uploads before the host rendezvous on the routes.
-                used = {s for s, _ in ready.values()}
-                for slot in range(n_slots):
-                    if slot not in used:
-                        refill(slot)
-
                 x_t = _device_tensor(x, (m, H), torch.bfloat16) if x else None
                 ids_t = _device_tensor(ids, (m, k), torch.int32)
                 w_t = _device_tensor(routing, (m, k), torch.float32)
@@ -2172,7 +2189,7 @@ class Prefill:
                                 skip.add(j)
                             self.chunks_skipped += 1
                     share = None
-                    if x_t is not None and cpu_share() and self.native is not None and n_chunks > 1:
+                    if x_t is not None and cpu_share(m) and self.native is not None and n_chunks > 1:
                         ram_chunks = (self.cold.C // CH) if (self.cold is not None and self.cold.vexpert is not None) else n_chunks
                         blocked = set(range(ram_chunks, n_chunks)) if ram_chunks < n_chunks else None
                         waits = n_chunks - len(issued)
@@ -2226,6 +2243,12 @@ class Prefill:
                     for j, c in enumerate(host[:n_chunks]):
                         offsets.append(offsets[-1] + (0 if j in skip else int(c)))
                     total_gpu = offsets[-1]
+
+                # Issue initial DMA uploads only after residency, empty chunks, and CPU share are known.
+                used = {s for s, _ in ready.values()}
+                for slot in range(n_slots):
+                    if slot not in used:
+                        refill(slot)
 
                 is_nvfp4 = not self.mxfp4
                 is_situ = self.situ_gate_cap > 0.0 or self.situ_up_cap > 0.0
@@ -2831,17 +2854,8 @@ class Prefill:
                     elif state['cross'] < n_cross:
                         issue_cross(slot)
 
-                # Start DMA uploads immediately while GPU sorts routes and quantizes x_t.
                 busy_slots = {s for s, _ in ready.values()}
                 free_slots = [s for s in range(n_slots) if s not in busy_slots]
-                primed = 0
-                for s in free_slots:
-                    if primed >= 2:
-                        break
-                    while state['next'] < n_chunks and state['next'] in issued:
-                        state['next'] += 1
-                    if state['next'] < n_chunks:
-                        upload(state['next'], s); state['next'] += 1; primed += 1
 
                 x_t = _device_tensor(x, (m, H), torch.bfloat16)
                 ids_t = _device_tensor(ids, (m, k), torch.int32)
@@ -2884,8 +2898,8 @@ class Prefill:
                             skip.add(j)
                         self.chunks_skipped += 1
 
-                # Fill remaining staging slots now that residency and empty chunks are known.
-                for s in free_slots[primed:]:
+                # Fill staging slots only after residency and empty chunks are known.
+                for s in free_slots:
                     refill(s)
 
                 if total_routes == 0:
@@ -3155,8 +3169,7 @@ class Prefill:
                 ready[j] = (slot, done)
                 self.chunk_uploads += 1
 
-            def unpack(j):
-                b = j % 2
+            def unpack(j, b, refill_fn=None):
                 slot, done = ready.pop(j)
                 _unpack_stream.wait_event(done)
                 if buf_free[b] is None:
@@ -3171,25 +3184,19 @@ class Prefill:
                     ev = torch.cuda.Event(); ev.record(_unpack_stream)
                 slot_free[slot] = ev
                 unpacked_done[j] = ev
-                if j + n_slots < n_chunks:
-                    upload(j + n_slots, slot)
-                elif j + n_slots - n_chunks < n_cross:
-                    # Slot is free for the rest of this layer: next layer's chunk. Only the unpack
-                    # reads staging slots (the GEMMs get the BF16 buffers), so the unpack event suffices.
-                    c = j + n_slots - n_chunks
-                    _copy_stream.wait_event(ev)
-                    target._upload_chunk(_slots[slot], c * target.chunk,
-                                         min(target.experts, (c + 1) * target.chunk), _copy_stream.cuda_stream)
-                    done = torch.cuda.Event(); done.record(_copy_stream)
-                    cross.append((c, done, slot))
+                if refill_fn is not None:
+                    refill_fn(slot)
+                return slot
 
-            # Start the weight pipeline before the host rendezvous on the routes.
+            # Start the weight pipeline before the host rendezvous on the routes; defer slot refill
+            # until spans are known so empty chunks are skipped without violating double-buffer parity.
             used = {s for s, _ in ready.values()}
             free = [s for s in range(n_slots) if s not in used]
-            for j in range(min(n_slots, n_chunks)):
+            pre_limit = min(n_slots, n_chunks)
+            for j in range(pre_limit):
                 if j not in ready:
                     upload(j, free.pop(0))
-            unpack(0)
+            slot0 = unpack(0, 0, refill_fn=None)
 
             def env_int(name, default):
                 return int(os.environ.get(name, default))
@@ -3227,16 +3234,49 @@ class Prefill:
                 spans.append((int(tile_bounds[e0]), int(tile_bounds[e1]), int(starts[e0]),
                               int(ends[e1 - 1] - starts[e0])))
             self.chunks_skipped += sum(1 for s in spans if s[3] == 0)
+            # Active chunk list keeps chunk 0 at step=0 (already unpacked into _unpacked2[0]) and skips empty
+            # chunks 1..n_chunks-1 while strictly alternating double-buffer slot b = step % 2 to prevent concurrent overwrite.
+            active = [0] + [j for j in range(1, n_chunks) if spans[j][3] > 0]
+            up_state = dict(next=pre_limit, cross=0)
+
+            def refill_slot(slot):
+                while up_state['next'] < n_chunks and spans[up_state['next']][3] == 0:
+                    up_state['next'] += 1
+                if up_state['next'] < n_chunks:
+                    c = up_state['next']; up_state['next'] += 1
+                    upload(c, slot)
+                elif up_state['cross'] < n_cross:
+                    c = up_state['cross']; up_state['cross'] += 1
+                    if slot_free[slot] is None:
+                        _copy_stream.wait_stream(compute)
+                    else:
+                        _copy_stream.wait_event(slot_free[slot])
+                    target._upload_chunk(_slots[slot], c * target.chunk,
+                                         min(target.experts, (c + 1) * target.chunk), _copy_stream.cuda_stream)
+                    done = torch.cuda.Event(); done.record(_copy_stream)
+                    cross.append((c, done, slot))
+
+            # Refill chunk-0's consumed staging slot, reclaim any pre-uploaded empty chunks 1..pre_limit-1,
+            # and utilize any extra free slots for upcoming non-empty or cross-layer chunks.
+            refill_slot(slot0)
+            for j in range(1, pre_limit):
+                if spans[j][3] == 0 and j in ready:
+                    reclaimed_slot, done = ready.pop(j)
+                    slot_free[reclaimed_slot] = done
+                    refill_slot(reclaimed_slot)
+            while free:
+                refill_slot(free.pop(0))
+
             rows_max = max([s[3] for s in spans] + [1])
             mid = torch.empty((rows_max, I), dtype=torch.float32, device='cuda')
             acc = torch.zeros((size, H), dtype=torch.float32, device='cuda')
             routes = torch.empty((rows_max, H), dtype=torch.float32, device='cuda')
             weights_ptr = Pointer(routing, torch.float32)
-            for j in range(n_chunks):
-                if j + 1 < n_chunks:
-                    unpack(j + 1)
+            for step, j in enumerate(active):
+                b = step % 2
+                if step + 1 < len(active):
+                    unpack(active[step + 1], (step + 1) % 2, refill_fn=refill_slot)
                 t0, t1, r0, rows = spans[j]
-                b = j % 2
                 compute.wait_event(unpacked_done.pop(j))
                 if rows:
                     w13, w2 = _unpacked2[b]
@@ -3277,3 +3317,124 @@ class Prefill:
                     retired += [weakref.ref(t) for t in pair]
                 _unpacked2 = None
                 return tuple(retired)
+
+
+def prewarm_triton_kernels(prefill_obj, top_k: int, out_scale: float = 1.0) -> int:
+    """Eagerly compile and device-load backend prefill Triton kernels while VRAM is abundant."""
+    H, I, E, CH = prefill_obj.hidden, prefill_obj.inter, prefill_obj.experts, prefill_obj.chunk
+    k = max(1, min(16, int(top_k)))
+    m = 8
+    dev = torch.device('cuda')
+    launches = 0
+
+    # 1. _hist_rows (aligned + unaligned ROWS band slice, div-16 + non-div-16 nb) and _reduce_band
+    rows_d = torch.zeros(24, dtype=torch.int32, device=dev)
+    rc_d = torch.zeros(24, dtype=torch.int32, device=dev)
+    for r_view in (rows_d, rows_d[1:]):
+        for nb in (m, 16):
+            _hist_rows[(1,)](r_view, rc_d, nb, 512, num_warps=4)
+            launches += 1
+
+    parts_d = torch.zeros((m, H), dtype=torch.bfloat16, device=dev)
+    perm_d = torch.arange(m, dtype=torch.int32, device=dev)
+    off_d = torch.arange(m + 1, dtype=torch.int32, device=dev)
+    acc_d = torch.zeros((m, H), dtype=torch.float32, device=dev)
+    cpu_out_d = torch.zeros((m, H), dtype=torch.float32, device=dev)
+    cpu_idx_d = torch.full((m,), -1, dtype=torch.int32, device=dev)
+    out_d = torch.zeros((m, H), dtype=torch.bfloat16, device=dev)
+    grid_rb = (m, tr.cdiv(H, 512))
+    scales = [1.0] if float(out_scale) == 1.0 else [1.0, float(out_scale)]
+    for is_first, is_last, has_cpu in (
+        (True, True, False),
+        (True, True, True),
+        (True, False, False),
+        (False, False, False),
+        (False, True, False),
+        (False, True, True),
+    ):
+        # Single-band (is_first & is_last) passes parts_buf (*bf16) for ACC; multi-band passes acc (*fp32).
+        # When not has_cpu, _run_fp4 passes parts_buf (*bf16) for CPU_OUT and roff (*i32) for CPU_IDX.
+        acc_arg = parts_d if (is_first and is_last) else acc_d
+        cpu_arg = cpu_out_d if has_cpu else parts_d
+        cidx_arg = cpu_idx_d if has_cpu else off_d
+        if is_last:
+            for sc in scales:
+                for add_flag in (False, True):
+                    _reduce_band[grid_rb](
+                        parts_d, perm_d, off_d, acc_arg, cpu_arg, cidx_arg, out_d,
+                        is_first, True, has_cpu, 512, H, add_flag, sc, num_warps=8,
+                    )
+                    launches += 1
+        else:
+            _reduce_band[grid_rb](
+                parts_d, perm_d, off_d, acc_arg, parts_d, off_d, out_d,
+                is_first, False, False, 512, H, num_warps=8,
+            )
+            launches += 1
+
+    # 2. _mark_chunk_tokens, _compact_chunk_rows, and _gather_fp8_and_ids
+    n_chunks = max(1, (E + CH - 1) // CH)
+    if k <= 16:
+        ids_d = torch.zeros((m, k), dtype=torch.int32, device=dev)
+        touch_d = torch.zeros((n_chunks + 1, m), dtype=torch.uint8, device=dev)
+        flags_d = torch.zeros(2, dtype=torch.int32, device=dev)
+        _mark_chunk_tokens[(1,)](ids_d, touch_d, flags_d, m, E, CH, n_chunks, k, 256, num_warps=4)
+        off_c = torch.zeros(n_chunks + 1, dtype=torch.int32, device=dev)
+        _compact_chunk_rows[(1,)](touch_d, off_c, rows_d, m, 1024, num_warps=4)
+        launches += 2
+        if os.environ.get('XTIER_PREFILL_FP4') == '1' and prefill_obj._fp4_ready(torch.bfloat16):
+            is_nvfp4 = not prefill_obj.mxfp4
+            xq_cols = H // 2 if is_nvfp4 else H
+            sf_cols = H // 16 if is_nvfp4 else H // 32
+            b_sf = tr.next_power_of_2(max(16, sf_cols))
+            xq_all = torch.zeros((m, xq_cols), dtype=torch.uint8, device=dev)
+            xsf_all = torch.zeros((m, sf_cols), dtype=torch.uint8, device=dev)
+            w_all = torch.zeros((m, k), dtype=torch.float32, device=dev)
+            xq_o = torch.zeros((m, xq_cols), dtype=torch.uint8, device=dev)
+            xsf_o = torch.zeros((m, sf_cols), dtype=torch.uint8, device=dev)
+            ids_o = torch.zeros((m, k), dtype=torch.int32, device=dev)
+            w_o = torch.zeros((m, k), dtype=torch.float32, device=dev)
+            for hs in (False, True):
+                _gather_fp8_and_ids[(m, tr.cdiv(xq_cols, 512))](
+                    xq_all, xsf_all, ids_d, w_all, rows_d,
+                    xq_o, xsf_o, ids_o, w_o, hs, 0, 512, b_sf, xq_cols, sf_cols, k, num_warps=4,
+                )
+                launches += 1
+
+    # 3. _gate and _down (unpacked BF16 path, matching layer env tiling & launch options)
+    tm = int(os.environ.get('XTIER_PREFILL_TILE_M', '32'))
+    gbn = int(os.environ.get('XTIER_GATE_BN', '64'))
+    gbk = int(os.environ.get('XTIER_GATE_BK', '64'))
+    dbn = int(os.environ.get('XTIER_DOWN_BN', '64'))
+    dbk = int(os.environ.get('XTIER_DOWN_BK', '32'))
+    precision = os.environ.get('XTIER_DOWN_PRECISION', 'tf32x3')
+    def _lopts(name):
+        v = os.environ.get(name)
+        return {} if not v else dict(zip(('num_warps', 'num_stages'), map(int, v.split(','))))
+    if I % gbn == 0 and H % dbn == 0 and H % gbk == 0 and I % dbk == 0:
+        x_d = torch.zeros((m, H), dtype=torch.bfloat16, device=dev)
+        w13_d = torch.zeros((1, 2 * I, H), dtype=torch.bfloat16, device=dev)
+        w2_d = torch.zeros((1, H, I), dtype=torch.bfloat16, device=dev)
+        s_dummy = torch.zeros(1, dtype=torch.uint8, device=dev)
+        g13_d = torch.ones((1, 2), dtype=torch.float32, device=dev)
+        g2_d = torch.ones((1,), dtype=torch.float32, device=dev)
+        ord_d = torch.zeros(m * k, dtype=torch.int32, device=dev)
+        te_d = torch.zeros(1, dtype=torch.int32, device=dev)
+        ts_d = torch.zeros(1, dtype=torch.int32, device=dev)
+        tn_d = torch.ones(1, dtype=torch.int32, device=dev)
+        mid_d = torch.zeros((1, I), dtype=torch.float32, device=dev)
+        rt_d = torch.zeros((1, H), dtype=torch.float32, device=dev)
+        _gate[(1, I // gbn)](
+            x_d, w13_d, s_dummy, g13_d, ord_d, te_d, ts_d, tn_d, mid_d, 0, 0,
+            k, tm, gbn, gbk, True, H, I, prefill_obj.swiglu_limit, MX=prefill_obj.mxfp4,
+            ALPHA=prefill_obj.swiglu_alpha, BETA=prefill_obj.swiglu_beta, MXFP8=prefill_obj.mxfp8,
+            GATE_CAP=prefill_obj.situ_gate_cap, UP_CAP=prefill_obj.situ_up_cap, **_lopts('XTIER_GATE_LAUNCH'),
+        )
+        _down[(1, H // dbn)](
+            mid_d, w2_d, s_dummy, g2_d, ord_d, te_d, ts_d, tn_d, rt_d, 0, 0,
+            tm, dbn, dbk, precision, True, H, I, True, MX=prefill_obj.mxfp4,
+            MXFP8=prefill_obj.mxfp8, **_lopts('XTIER_DOWN_LAUNCH'),
+        )
+        launches += 2
+    torch.cuda.current_stream().synchronize()
+    return launches

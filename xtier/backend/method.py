@@ -355,9 +355,11 @@ class XTierMoEMethod(FusedMoEMethodBase):
             XTierMoEMethod._register_all()
         if not capturing and m > config.decode_max() and tail.eval_rank() and not self.cfg.draft:   # measuring only
             weights = tail.prefill_mask(self.pool, ids, weights, tail.eval_rank())
-        if not capturing and m > config.decode_max() and self.pool is not None and not self.pool.full:
+        if not capturing and self.pool is not None and not self.pool.full:
+            from xtier.backend import prefill as _bp
             from xtier.cache import pool as cache_pool
-            cache_pool.record_prompt(self.pool, ids)   # XTIER_CACHE_PROMPT=1: the prompt warms the expert cache
+            if m > config.decode_max() or (cache_pool.has_pending_prompt() and _bp.in_extend()):
+                cache_pool.record_prompt(self.pool, ids)   # XTIER_CACHE_PROMPT=1: the prompt warms the expert cache
         timed = config.timing() and not capturing and m > config.decode_max()
         if timed:
             torch.cuda.current_stream().synchronize()
@@ -413,7 +415,7 @@ class XTierMoEMethod(FusedMoEMethodBase):
             return False
         if self.pool is not None and self.pool.full:
             return False
-        if _bp.cpu_share():
+        if _bp.cpu_share(m):
             return False
         if os.environ.get('XTIER_PREFILL_FP4') != '1' or not self.prefill._fp4_ready(torch.bfloat16):
             return False
@@ -620,6 +622,8 @@ class XTierMoEMethod(FusedMoEMethodBase):
         if cached:
             from xtier.cache import pool
             pool.fill_all()
+        from xtier import prebuild
+        prebuild.prewarm_triton(new)
 
     @staticmethod
     def _cache_start():

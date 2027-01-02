@@ -85,8 +85,9 @@ MODEL = {
         miss_option([{'cold': c} for c in ('10', '20', '30')]),   # not on layers with cold experts
         # 2026-11-11: the cold prefill of a 128K prompt +3% at 48K chunks, of 64K / 520K prompts +10% / +7% at 22K
         # chunks, decode unchanged; on by default since then. Not on layers with cold experts
-        share_option('off', '读长提示时路由少的专家块交给 CPU 同时算。64K 分层子块预填走纯 GPU MXFP8 DMA 流水（零 BF16 数值差，'
-                            '且不与环形 DMA Scale 预打包及 io_uring 争核），默认关；22K/32K 分块可按需开启', [{'cold': c} for c in ('10', '20', '30')]),
+        share_option('auto', '读短中段提示（≤8K token）时将轻量专家块交给 CPU 并行分担，消除 1.5K–8K 预填悬崖；'
+                             '>8K 长块自动切回纯 GPU MXFP8 DMA 流水（零 BF16 数值差，且不与环形 DMA Scale 预打包及 io_uring 争核），'
+                             '默认自动；也可强制全开或关闭', [{'cold': c} for c in ('10', '20', '30')]),
         # 2026-11-11 at 48K chunks, a 227K-token cold prompt beside a decoding request (158 tok/s alone), 72 steps
         # measured: the decoding request keeps 20% of its speed and waits 7.4 s at the longest, the prompt's first
         # token comes after 44.5 s against 37.4 s alone (484K tokens: 96.0 against 74.3 s). 48 steps (the default of
@@ -148,7 +149,7 @@ def build(o, port):
     if not base and (int(chunk) >= 65536 or int(slots) >= 46):
         env.update(MEM='0.88', XTIER_PREFILL_ASYNC_SYNC='1')
     if not base and o['cold'] == 'off':
-        env.update(XTIER_GPU_PREFILL_MIN='2048', XTIER_HYBRID_PREFILL_MAX='2048')
+        env.update(XTIER_GPU_PREFILL_MIN='1536', XTIER_HYBRID_PREFILL_MAX='1536')
     if not base:
         env.update(
             XTIER_CACHE_PROMPT='1',

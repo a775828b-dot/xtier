@@ -23,7 +23,7 @@ English: [README](README.en.md) · [Quick start](quickstart.en.md)
 |---|---|
 | 从空机器到第一次请求：环境、模型准备、启动命令、测试请求 | [快速开始](quickstart.md)（[English](quickstart.en.md)） |
 | 已经有 SGLang 环境 | [快速上手](../README.md#快速上手) |
-| 测试过的版本：SGLang、Python、PyTorch、驱动、模型 | [支持情况](support.md#v026-的测试环境)、[constraints.txt](../constraints.txt) |
+| 测试过的版本：SGLang、Python、PyTorch、驱动、模型 | [支持情况](support.md#v027-的测试环境)、[constraints.txt](../constraints.txt) |
 | 不加载模型，核对 SGLang 和 XTier 对得上 | `python tools/check_sglang.py --strict` |
 | 单卡 24 GB（RTX 4090 / 3090）和约 120 GB 内存，比如租用的云主机 | [Qwen3.8 配置](../configs/qwen38-rtx4090-3090/README.md) |
 | Zen2 + 双卡（已准备，还没有在这类机器上跑过） | [部署说明](deploy-zen2-dual-gpu.md) |
@@ -46,7 +46,10 @@ English: [README](README.en.md) · [Quick start](quickstart.en.md)
 |---|---|---|
 | [inkling2-small-pro5000-nps4](../configs/inkling2-small-pro5000-nps4/) | Inkling-2-Small，RTX PRO 5000 72GB + 2× EPYC 9334 | 默认方案 A+（2% 冷尾，64K 单块）与方案 B2（`cold=off`） |
 | [hy4-flash-pro5000-nps4](../configs/hy4-flash-pro5000-nps4/) | Hunyuan-4-Flash NVFP4，RTX PRO 5000 72GB + 2× EPYC 9334 | 1M 上下文 + 原生 DFly2 投机解码 |
-| [ds41-pro5000-nps4](../configs/ds41-pro5000-nps4/) | DeepSeek V4.1 Flash 1214 / 1017，RTX PRO 5000 72GB + 2× EPYC 9334 | 测速用的配置 |
+| [ds41-pro5000-nps4](../configs/ds41-pro5000-nps4/) | DeepSeek V4.1 Flash 1214 / 1017，RTX PRO 5000 72GB + 2× EPYC 9334 | 测速用的单卡 1M 配置 |
+| [ds41-pro5000-tp2](../configs/ds41-pro5000-tp2/README.md) | DeepSeek V4.1 Flash 1214 / 1017，2× RTX PRO 5000 72GB（SM120）TP=2 | 104→136 弹性热槽 + NVMe Engram + Layer-Major TP=2（双进程单测已过，待实体双卡实测） |
+| [ds41-pro6000-tp2](../configs/ds41-pro6000-tp2/README.md) | DeepSeek V4.1 Flash 1017，2× RTX PRO 6000 96GB（SM120）TP=2 | 社区实测双卡 96GB 1M/2M 池配置（#27） |
+| [ds41-l20-tp2](../configs/ds41-l20-tp2/README.md) | DeepSeek V4.1 Flash 1214 / 1017，2× NVIDIA L20 48GB（SM89）TP=2 | 社区实测双卡 SM89 配置，支持 1M RoPE 扩展（#18 / #31） |
 | [ds41-mini-5090sim](../configs/ds41-mini-5090sim/) | 同上，模拟 32 GB 显存 + 128 GB 内存 | [最小化运行](../README.md#最小化运行32-gb-显存--128-gb-内存跑-deepseek-v41-flash-1017) |
 | [glm53-pro5000-nps4](../configs/glm53-pro5000-nps4/README.md) | GLM-5.3 Flash，RTX PRO 5000 | 测速用的配置 |
 | [glm53-2x5070ti-zen2](../configs/glm53-2x5070ti-zen2/README.md) | GLM-5.3 Flash，2× RTX 5070 Ti + 2× EPYC 7642 | 已准备，还没有在这类机器上跑过 |
@@ -86,6 +89,7 @@ English: [README](README.en.md) · [Quick start](quickstart.en.md)
 
 | 报告 | 内容 |
 |---|---|
+| [2027-01-02 v0.2.7：c=4 并发 PD 抗互卡通用底座、DS4.1 中段提速与 Layer-Major TP=2](reports/2027-01-02-v0.2.7-c4-pd-and-tp2.md) | 零 SGLang 补丁（SGLang `34cf0c427a`）+ PR `#28/#29/#30/#31` 收口加固：模型无关 `c=4 PD` 抗互卡底座（比例仿射 `--prefill-decode-interval` + 几何均值分母、并发活跃解码动态缩块 `XTIER_CONCURRENT_CHUNK_SIZE`、`ForwardBatch.init_new` / `Scheduler.on_idle` 联动、非盲 `_run_fp4`/`_run_mxfp8` 驻留过滤与 `<SM90` `_run_overlap` `step % 2` 双缓冲空块跳过、频段门控 `XTIER_PREFILL_CPU_SHARE=auto`、启动期 Triton 预热清零运行期 JIT 告警、弹性热槽 `recent_pred[-32:]` p75 抗 100K+ 震荡、确定性 `busy_decode` W-TinyLFU 保护与跨块末块延迟 `record_prompt`）+ `DS4.1` 专项（`mhc_sm120` 4 点预热、`HYBRID_PREFILL_MAX=1536` + `cpushare=auto(≤8K)`、`Layer-Major` `TP>1` 双 `All-Reduce` 与 `configs/ds41-pro5000-tp2/`）；`hy4flash` 零改包 `Exp-0b` `3.55×`、`Exp-5` `W0+W1` `+35.2%`；`DS4.1-1214` `c=4` 纯解码 `214.9 tok/s`（最大卡顿 `144 ms`）、`Exp-0b` `4.00×`、`3D+1P` `2K` TTFT `-43.8%`、`64K` `3D` 冰封 `-61.0%`、`950K` 解码 `118.7 tok/s`、13 段 PPL `1.20832`、10 分钟 `real_agent_gate` `63/63`（中段 P90 `1.931 s`）；全量 Tier 0–3、ASan/TSan、SM86 `c=1/2` 与干净 checkout 演练全过 |
 | [2026-12-28 跟进 SGLang 34cf0c4 与 FlashInfer 0.7.8（v0.2.6）](reports/2026-12-28-v0.2.6-sglang-34cf0c4.md) | 零 SGLang 补丁跟进官方 main `34cf0c427a`（+737 提交）与 `flashinfer-python==0.7.8`（`torch`/`triton` 零变更）：适配 KV 池配置器包拆解（#62147/#62145）、HiCache 草稿计划迁移（#61465）、FA4 beta43 `cute_legacy`（#58529）、QSA `float4` top-k 4-float 对齐（#58151）、Hy4-Flash 混合 SWA+DSA `IndexPoolRing` 全量透传与注入（#61433），主动退役已上游修复的 Hy4 DFly2 拦截/签名绕行钩子（#61216），5 架构 171 条指纹全绿；DS4.1-1214 1M 全量 Tier 3（13 段 PPL `1.20934`、950K 单会话 `107.5 tok/s` `25.64 ms/步` 0 OOM、10 分钟 `real_agent_gate` 61/61 全绿、SM86 模拟 `0/8`）、GLM-5.3 核心回归、3 模型 Tier 2 与干净 checkout 演练全过 |
 | [2026-12-23 v0.2.5：DS4.1-1214 全链路严格无损（TVD=0）提速与通用底座升级](reports/2026-12-23-v0.2.5-ds41-lossless-speedup.md) | 零 SGLang 补丁、对标官方 DeepInfer 逐位对齐：MXFP4 2-bit 差值压缩 `s2b`（AVX-512 VBMI + AVX2 双 ISA 0-ULP，宿主 RSS `-43.4 GiB` / `Swap 0`）+ 810 MiB 环形锁页异步 Scale 流水、全秩 NVFP4 草稿词表头（`355 MiB`，1.82×）、L0..L19 分层子块 64K 单块预填（默认 `64K/46 槽` + 1M KV）+ 可选 SM120 DSA 认证剪枝、4-Ring `io_uring READ_FIXED` 行表引擎与零同步 Draft-Time Engram 预热、解耦 `draft_gamma=5 / verify_stride=12` SAM 超块与严格 `TVD=0` `stochastic_sam`；DS4.1-1214 `decode_speed c=1 188.3`（`+19.7%`）、`agent_bench 186.6`（中位 `269.6`、`500K 337.1`）、`64K/520K` 冷预填 `7,576 / 9,933 tok/s`、`950K 104.5 tok/s`（`+14.8%`）、13 段 PPL `1.20924`；全量 Tier 0–3、TSan/ASan、SM86 模拟与新用户演练全绿 |
 | [2026-12-21 跟进 SGLang a0867fb（v0.2.4）](reports/2026-12-21-v0.2.4-sglang-a0867fb.md) | 核心依赖零变更；零补丁适配 SGLang `a0867fb934`（`EngramEmbedding` `weight_dtype`、`qsa_fp4` `k_scales/v_scales`、`<SM89` `fp4_quant_blocks` 软件 E4M3 缩放重建，5 架构 164 条指纹全绿）；Qwen3.8 64K 捞针预填受益上游 `sparse_gqa_prefill_sm120` 达 `4,289 tok/s`；DS4.1-1214 单会话 1M 全量 Tier 3（950K / `agent_bench` / 多模态 `6/6` / `abuse_test 44/44` / `2^31`&`2^32` 回绕 / SM86 整模型模拟）与干净 checkout 演练全过 |

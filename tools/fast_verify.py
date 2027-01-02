@@ -190,6 +190,7 @@ def select_tier1_tests(scopes):
     if 'core' in sc:
         add('fp8_weights_check', [py, 'tests/fp8_weights_check.py'])
         add('elastic_check', [py, 'tests/elastic_check.py'])
+        add('pd_general_check', [py, 'tests/pd_general_check.py'])
         add('pool_wrap_check', [py, 'tests/pool_wrap_check.py'])
         add('rows_tinylfu_check', [py, 'tests/rows_tinylfu_check.py'])
         add('rows_uring_check', [py, 'tests/rows_uring_check.py'])
@@ -236,6 +237,7 @@ def select_tier1_tests(scopes):
         add('mxfp4_s2b_check', [py, 'tests/mxfp4_s2b_check.py'])
         add('prefill_slab_check', [py, 'tests/prefill_slab_check.py'])
         add('layer_major_prefill_check', [py, 'tests/layer_major_prefill_check.py'])
+        add('ds_layer_major_tp_check', [py, 'tests/ds_layer_major_tp_check.py'])
         add('dsa_cert_prune_check', [py, 'tests/dsa_cert_prune_check.py'])
         add_preset_suite('ds41_1017')
     if 'qwen38' in sc:
@@ -253,6 +255,7 @@ def select_tier1_tests(scopes):
         add('sm89_block_fp8_check', [py, 'tests/sm89_block_fp8_check.py'])
         add('cpu_image_check', [py, 'tests/cpu_image_check.py'])
         add('radix_draft_fixes_check', [py, 'tests/radix_draft_fixes_check.py'])
+        add('pd_general_check', [py, 'tests/pd_general_check.py'])
     return ordered
 
 

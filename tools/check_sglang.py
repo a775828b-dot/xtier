@@ -57,20 +57,49 @@ ATTRIBUTES = [   # (class, attribute, what XTier loses without it)
     ('sglang.srt.constrained.reasoner_grammar_backend.ReasonerGrammarObject', 'think_end_ids', 'thinking-region grammar mask fast path'),
     ('sglang.srt.plugins.hook_registry.HookRegistry', '_hooks', 'the stop on a hook that did not apply (xtier/plugin.py)'),
     ('sglang.srt.plugins.hook_registry.HookRegistry', '_patched', 'the same'),
+    ('sglang.srt.managers.scheduler.Scheduler', 'prefill_decode_interval', 'proportional interleave scaling'),
+    ('sglang.srt.managers.scheduler.Scheduler', '_prefill_decode_interval_remaining', 'proportional interleave scaling'),
+    ('sglang.srt.managers.scheduler.Scheduler', 'chunked_prefill_size', 'proportional interleave and concurrent chunk cap'),
+    ('sglang.srt.managers.scheduler.Scheduler', 'max_prefill_tokens', 'concurrent chunk cap batch ceiling'),
+    ('sglang.srt.managers.scheduler.Scheduler', 'require_mlp_sync', 'DP-safe interleave and concurrent chunk gating'),
+    ('sglang.srt.managers.scheduler.Scheduler', 'dynamic_chunk_sizer', 'defer to native dynamic chunk sizer when active'),
+    ('sglang.srt.managers.scheduler.Scheduler', 'running_batch', 'active decode detection for interleave floor'),
+    ('sglang.srt.managers.scheduler.Scheduler', 'page_size', 'KV page alignment for concurrent chunk cap'),
+    ('sglang.srt.managers.scheduler.Scheduler', 'truncation_align_size', 'truncation alignment for concurrent chunk cap'),
+    ('sglang.srt.managers.schedule_batch.ScheduleBatch', 'extend_num_tokens', 'deterministic EXTEND token count for proportional interleave'),
+    ('sglang.srt.managers.schedule_batch.ScheduleBatch', 'extend_lens', 'deterministic EXTEND token count for proportional interleave'),
+    ('sglang.srt.managers.schedule_batch.ScheduleBatch', 'global_num_tokens', 'DP-synchronized EXTEND token count for proportional interleave'),
+    ('sglang.srt.managers.schedule_batch.ScheduleBatch', 'is_prefill_only', 'active decode detection for concurrent scheduling'),
+    ('sglang.srt.managers.schedule_batch.ScheduleBatch', 'is_extend_in_batch', 'DP-synchronized EXTEND detection for proportional interleave'),
+    (_FB, 'extend_is_final_cpu', 'multi-chunk continuation tracking for elastic cache and prompt deferral'),
+    (_FB, 'forward_mode', 'EXTEND mode detection in forward hooks'),
+    ('sglang.srt.models.deepseek_v2.DeepseekV2MoE', 'reduce_results', 'Layer-Major TP>1 MoE all-reduce gating'),
+    ('sglang.srt.models.deepseek_v2.DeepseekV2MoE', '_shared_expert_tp1', 'Layer-Major TP>1 replicated shared-expert handling'),
+    ('sglang.srt.layers.linear.RowParallelLinear', 'reduce_results', 'Layer-Major TP>1 attention wo_b all-reduce gating'),
 ]
 
 
 def has_attribute(cls, name):
     """Whether instances of cls have the attribute: a class attribute, a field, an annotation, or an assignment to
-    self.<name> in the class's (or a base class's) code."""
+    self.<name> (including tuple unpacking) in the class's (or a base class's) code."""
     for c in inspect.getmro(cls):
         if name in vars(c) or name in getattr(c, '__annotations__', {}):
             return True
         try:
-            if re.search(rf'self\.{re.escape(name)}\s*(:[^=\n]*)?=(?!=)', inspect.getsource(c)):
-                return True
+            src = inspect.getsource(c)
         except (OSError, TypeError):
-            pass
+            continue
+        if re.search(rf'self\.{re.escape(name)}\s*(:[^=\n]*)?=(?!=)', src):
+            return True
+        try:
+            tree = ast.parse(textwrap.dedent(src))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Attribute) and node.attr == name
+                    and isinstance(node.ctx, ast.Store)
+                    and isinstance(node.value, ast.Name) and node.value.id == 'self'):
+                return True
     return False
 
 

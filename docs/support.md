@@ -26,7 +26,7 @@
 | 其他显卡 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 架构低于 SM80 不支持 |
 
 上表 DeepSeek 在 RTX 30 / 40 系的结果都早于 SGLang 6162b07。v0.1.0 在这两代卡上第一个请求会崩（[#10](https://github.com/a775828b-dot/xtier/pull/10)），v0.1.1 已修；
-修复后只在 RTX PRO 5000 上模拟 SM86 跑过整模型（照抄 0 错，NLL 1.197），真卡结果要等作者确认。
+修复后在 RTX PRO 5000 上模拟 SM86 每个大版本都跑过整模型（`v0.2.7` 含 `c=1/c=2` 并发照抄 0 错），真卡结果要等作者确认。
 
 MiniMax-M3.1-Flash 只在 RTX PRO 5000 上跑过整模型，用 SGLang 的 M3.1 分支，2026-10-26 起暂停开发，新版本没有再测。
 
@@ -40,7 +40,9 @@ MiniMax-M3.1-Flash 只在 RTX PRO 5000 上跑过整模型，用 SGLang 的 M3.1 
 | 第二张卡当热专家池 | 模拟：2× RTX 4090，限制显存、拖慢第二张卡 | 模拟 | 单层 + 8 层截层（只确认能跑） | 单层 |
 | 第二张卡当热专家池 | **真实的异构卡**（如 PRO 5000 + PRO 4500、5090 + 5070 Ti） | 未验证 | 未验证 | 未验证 |
 | `TP=2` | 2× RTX 5070 Ti + Zen2 | 未验证 | 配置已准备（[configs](../configs/glm53-2x5070ti-zen2/README.md)），未验证 | 未验证 |
-| `TP=2` | 2× NVIDIA L20 48 GB（SM89） | 未验证 | 未验证 | 社区实测配置（[configs](../configs/ds41-l20-tp2/README.md)，#18） |
+| `TP=2` | 2× NVIDIA L20 48 GB（SM89） | 未验证 | 未验证 | 社区实测配置（[configs](../configs/ds41-l20-tp2/README.md)，#18 / #31） |
+| `TP=2` | 2× RTX PRO 6000 96 GB（SM120） | 未验证 | 未验证 | 社区实测配置（[configs](../configs/ds41-pro6000-tp2/README.md)，#27） |
+| `TP=2` | 2× RTX PRO 5000 72 GB（SM120） | 未验证 | 未验证 | 配置已准备（[configs](../configs/ds41-pro5000-tp2/README.md)），单机双进程 `tp_check` 与 `ds_layer_major_tp_check` 通过；双实体卡未验证 |
 | `TP=4` | | 未验证 | 未验证 | 未验证 |
 | 流水线并行（PP） | | 不支持 | 不支持 | 不支持 |
 
@@ -67,14 +69,14 @@ MiniMax-M3.1-Flash 只在 RTX PRO 5000 上跑过整模型，用 SGLang 的 M3.1 
 | 冷专家卸载 70% | DeepSeek，模拟 32 GB 显存 + 128 GB 内存（PCIe 4.0 盘） | 关 |
 | 大模型只存一份（`tools/cold_punch.py`） | DeepSeek 副本：打洞、30% 全套测试、恢复后 sha256 一致；其他模型只跑过小模型单元测试 | 手动 |
 | 快速加载（`XTIER_FAST_LOAD`） | DeepSeek、GLM、Qwen 整模型；TP 下在 2× RTX 4090 上跑过 Qwen | 关 |
-| 弹性热专家槽 | DeepSeek、GLM 默认开；Qwen 实测没有收益 | 启动台按模型 |
+| 弹性热专家槽 | DeepSeek、GLM、Hy4-Flash 默认开；Qwen 实测没有收益 | 启动台按模型 |
 | 规划器自动布局 | Qwen 默认用；DeepSeek、GLM 用固定槽数 | 启动台按模型 |
 | 未命中专家 GPU 代算 | 三个模型能跑；本机反而变慢，弱 CPU 只模拟过（8 线程 +6–7%） | 关 |
-| 投机解码 | DeepSeek DSpark、GLM EAGLE、Qwen MTP，都是整模型 | 启动台按模型 |
+| 投机解码 | DeepSeek DSpark、GLM EAGLE、Qwen MTP、Hy4-Flash DFly2，都是整模型 | 启动台按模型 |
 
-## v0.2.6 的测试环境
+## v0.2.7 的测试环境
 
-零 SGLang 源码补丁跟进官方 main `34cf0c427a`（`a0867fb934` 之后 737 个提交；仅同步升级 `flashinfer-python==0.7.8`，`torch 2.15.0`、`triton 3.9.0`、`sglang-kernel 0.4.12`、`sgl-deep-gemm 0.3.0`、`sgl-flash-mla 1.0.5`、`sgl-deepseek-recipe 0.2.3` 零变更），完成 **DeepSeek V4.1 Flash 1214（单会话 1M + 64K/46 槽 + 100G NVMe KV）** 全量 Tier 3（含 10 分钟真实代理门禁 `real_agent_gate.py`、`2^31/2^32` 回绕与 SM86 整模型模拟）、**GLM-5.3 Flash** 核心 Tier 3 回归与 `hy4flash` / `qwen38` / `glm53` 全三模型 Tier 2 回归，详见[发版报告](reports/2026-12-28-v0.2.6-sglang-34cf0c4.md)。
+零 SGLang 源码补丁（保持官方 main `34cf0c427a` 与 `constraints.txt` 零依赖变更），交付**模型无关 `c=4` 并发 PD 抗互卡通用底座**、**`DeepSeek V4.1` 中段无悬崖提速与 `Layer-Major TP=2` 双 `All-Reduce` + 双 RTX PRO 5000 预设**以及社区 PR `#28/#29/#30/#31` 收口加固。完成 **DeepSeek V4.1 Flash 1214（单会话 1M + 64K/46 槽 + 100G NVMe KV）** 全套 `c=4 PD` 8 项基准与全量 Tier 3（含 10 分钟 `real_agent_gate.py`、`2^31/2^32` 回绕与带 `v0.2.7` 参数的 SM86 `c=1/c=2` 整模型模拟）、**GLM-5.3 Flash** 全套 Tier 3 回归、`hy4flash` 零改包 `c=4 PD` A/B 与 `hy4flash` / `qwen38` / `glm53` 全三模型 Tier 2 `[6/6]`、ASan/TSan 及双进程 `TP=2` 等价测试，详见[发版报告](reports/2027-01-02-v0.2.7-c4-pd-and-tp2.md)。
 
 | 项目 | 版本 |
 |---|---|
@@ -85,7 +87,7 @@ MiniMax-M3.1-Flash 只在 RTX PRO 5000 上跑过整模型，用 SGLang 的 M3.1 
 | Triton | 3.9.0 |
 | transformers | 5.19.0 |
 | 其他 Python 包 | [constraints.txt](../constraints.txt) |
-| 驱动 | NVIDIA 595.99.02（CUDA 13.0 要 580 以上） |
+| 驱动 | NVIDIA 595.112.13（CUDA 13.0 要 580 以上） |
 | 系统 | Ubuntu 24.04，内核 7.0，g++ 13.3 |
 | 硬件 | RTX PRO 5000 72GB，2× EPYC 9334（NPS4），384 GiB DDR5 |
 
